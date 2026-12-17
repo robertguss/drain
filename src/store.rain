@@ -5,10 +5,6 @@ import std.Sort
 import Types
 import Glob
 import Resp
-import RHash
-import RList
-import RSet
-import ZSet
 import Db
 import PubSub
 

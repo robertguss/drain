@@ -3,10 +3,6 @@ module SimVopr
 import std.Str
 import Types
 import Resp
-import RHash
-import RList
-import RSet
-import ZSet
 import Db
 import Aof
 import Server

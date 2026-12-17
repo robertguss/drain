@@ -2,10 +2,6 @@ module Aof
 
 import Types
 import Resp
-import RHash
-import RList
-import RSet
-import ZSet
 import Db
 import PubSub
 import Store
