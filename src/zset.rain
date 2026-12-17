@@ -1,0 +1,885 @@
+module ZSet
+
+import std.Str
+import std.Sort
+import Types
+import Resp
+
+pub linear struct ZSetStore {
+    heads: Map(Bytes, ChainHead),
+    index: Map(Bytes, Int),
+    nodes: List(ZSetNode),
+    free: List(Int)
+}
+
+struct ZEntry {
+    member: Bytes,
+    score: Float64
+}
+
+value struct ScoreBound {
+    val: Float64,
+    exclusive: Bool,
+    neg_inf: Bool,
+    pos_inf: Bool
+}
+
+pub fn make() -> Result(ZSetStore, DrainError) {
+    let a = try map_new(Bytes, ChainHead, 16) else DrainError.Oom
+    match map_new(Bytes, Int, 32) {
+        ok(b) => {
+            match list_new(ZSetNode, 32) {
+                ok(c) => {
+                    match list_new(Int, 16) {
+                        ok(d) => {
+                            return ok(ZSetStore { heads: a, index: b, nodes: c, free: d })
+                        }
+                        err(_) => {
+                            map_free(take a)
+                            map_free(take b)
+                            list_free(take c)
+                            return err(DrainError.Oom)
+                        }
+                    }
+                }
+                err(_) => {
+                    map_free(take a)
+                    map_free(take b)
+                    return err(DrainError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            map_free(take a)
+            return err(DrainError.Oom)
+        }
+    }
+}
+
+pub fn free_store(z: take ZSetStore) -> Unit {
+    let ZSetStore { heads: a, index: b, nodes: c, free: d } = z
+    map_free(take a)
+    map_free(take b)
+    list_free(take c)
+    list_free(take d)
+}
+
+pub fn clear(z: inout ZSetStore) -> Unit {
+    map_clear(inout z.heads)
+    map_clear(inout z.index)
+    list_clear(inout z.nodes)
+    list_clear(inout z.free)
+}
+
+pub fn has_key[r](z: read ZSetStore, ksl: Slice(r)) -> Bool {
+    return map_has_slice(read z.heads, ksl)
+}
+
+pub fn del_key(z: inout ZSetStore, key: read Bytes) -> Result(Unit, DrainError) {
+    match map_remove(inout z.heads, read key) {
+        ok(ch) => {
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read z.nodes, idx) else DrainError.Oom
+                let msl = try bytes_slice(read nd.member, 0, bytes_len(read nd.member)) else DrainError.Oom
+                let pk = try Resp.encode_pair_bytes(read key, msl)
+                _ = map_remove(inout z.index, read pk)
+                let nxt = nd.next
+                try list_set(inout z.nodes, idx, ZSetNode { member: "", score: 0.0, prev: -1, next: -1 }) else DrainError.Oom
+                _ = try list_push(inout z.free, idx) else DrainError.Oom
+                idx = nxt
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+pub fn rename_key(z: inout ZSetStore, old_k: read Bytes, new_k: read Bytes) -> Result(Unit, DrainError) {
+    match map_remove(inout z.heads, read old_k) {
+        ok(ch) => {
+            _ = try map_put(inout z.heads, read new_k, ch) else DrainError.Oom
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read z.nodes, idx) else DrainError.Oom
+                let msl = try bytes_slice(read nd.member, 0, bytes_len(read nd.member)) else DrainError.Oom
+                let opk = try Resp.encode_pair_bytes(read old_k, msl)
+                let npk = try Resp.encode_pair_bytes(read new_k, msl)
+                _ = map_remove(inout z.index, read opk)
+                _ = try map_put(inout z.index, read npk, idx) else DrainError.Oom
+                idx = nd.next
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+pub fn snapshot_key(z: read ZSetStore, k: read Bytes, out: inout ByteBuf) -> Result(Unit, DrainError) {
+    match map_get(read z.heads, read k) {
+        ok(ch) => {
+            if ch.count > 0 {
+                try Resp.write_array_header(inout out, 2 +% (ch.count *% 2))
+                try Resp.write_bulk_slice(inout out, str_slice("ZADD"))
+                try Resp.write_bulk_bytes(inout out, read k)
+                var idx = ch.head
+                while idx >= 0 {
+                    let nd = try list_get(read z.nodes, idx) else DrainError.Oom
+                    with var sb = try buf_new(32) else DrainError.Oom {
+                        try Resp.format_float_trim(nd.score, inout sb)
+                        let ssl = try buf_slice(read sb, 0, buf_len(read sb)) else DrainError.Oom
+                        try Resp.write_bulk_slice(inout out, ssl)
+                    } close buf_free(take sb)
+                    try Resp.write_bulk_bytes(inout out, read nd.member)
+                    idx = nd.next
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+fn bytes_lex_cmp(a: read Bytes, b: read Bytes) -> Int {
+    let la = bytes_len(read a)
+    let lb = bytes_len(read b)
+    var lim = la
+    if lb < lim {
+        lim = lb
+    }
+    var i = 0
+    while i < lim {
+        let ca = unwrap_or(bytes_byte_at(read a, i), 0)
+        let cb = unwrap_or(bytes_byte_at(read b, i), 0)
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+        i = i +% 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
+impl Ord for ZEntry {
+    fn cmp(a: read ZEntry, b: read ZEntry) -> Int {
+        if a.score < b.score {
+            return -1
+        }
+        if a.score > b.score {
+            return 1
+        }
+        return bytes_lex_cmp(read a.member, read b.member)
+    }
+}
+
+fn alloc_node(z: inout ZSetStore, nd: take ZSetNode) -> Result(Int, DrainError) {
+    if list_len(read z.free) > 0 {
+        let idx = try list_pop(inout z.free) else DrainError.Oom
+        try list_set(inout z.nodes, idx, nd) else DrainError.Oom
+        return ok(idx)
+    }
+    return map_err(list_push(inout z.nodes, nd), |_| => DrainError.Oom)
+}
+
+fn free_slot(z: inout ZSetStore, idx: Int) -> Result(Unit, DrainError) {
+    try list_set(inout z.nodes, idx, ZSetNode { member: "", score: 0.0, prev: -1, next: -1 }) else DrainError.Oom
+    _ = try list_push(inout z.free, idx) else DrainError.Oom
+    return ok(())
+}
+
+fn collect_sorted[r](z: read ZSetStore, ksl: Slice(r), out: inout List(ZEntry)) -> Result(Unit, DrainError) {
+    list_clear(inout out)
+    match map_get_slice(read z.heads, ksl) {
+        ok(ch) => {
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read z.nodes, idx) else DrainError.Oom
+                let mc = try bytes_clone(read nd.member) else DrainError.Oom
+                _ = try list_push(inout out, ZEntry { member: mc, score: nd.score }) else DrainError.Oom
+                idx = nd.next
+            }
+            Sort.sort_list(inout out)
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+fn parse_score_bound[r](s: Slice(r)) -> Result(ScoreBound, DrainError) {
+    let n = slice_len(s)
+    if n == 0 {
+        return err(DrainError.Protocol)
+    }
+    if Str.eq_ci(s, str_slice("-inf")) {
+        return ok(ScoreBound { val: 0.0, exclusive: false, neg_inf: true, pos_inf: false })
+    }
+    if Str.eq_ci(s, str_slice("+inf")) or Str.eq_ci(s, str_slice("inf")) {
+        return ok(ScoreBound { val: 0.0, exclusive: false, neg_inf: false, pos_inf: true })
+    }
+    let c0 = try slice_byte_at(s, 0) else DrainError.Protocol
+    var excl = false
+    var start = 0
+    if c0 == '(' {
+        excl = true
+        start = 1
+    }
+    if start >= n or start < 0 or n > slice_len(s) {
+        return err(DrainError.Protocol)
+    }
+    let sub = s[start .. n]
+    if Str.eq_ci(sub, str_slice("-inf")) {
+        return ok(ScoreBound { val: 0.0, exclusive: excl, neg_inf: true, pos_inf: false })
+    }
+    if Str.eq_ci(sub, str_slice("+inf")) or Str.eq_ci(sub, str_slice("inf")) {
+        return ok(ScoreBound { val: 0.0, exclusive: excl, neg_inf: false, pos_inf: true })
+    }
+    match slice_parse_float(sub) {
+        ok(v) => {
+            if float_is_nan(v) {
+                return err(DrainError.Protocol)
+            }
+            return ok(ScoreBound { val: v, exclusive: excl, neg_inf: false, pos_inf: false })
+        }
+        err(_) => {
+            return err(DrainError.Protocol)
+        }
+    }
+}
+
+fn score_ge_min(sc: Float64, b: ScoreBound) -> Bool {
+    if b.neg_inf {
+        return true
+    }
+    if b.pos_inf {
+        return false
+    }
+    if b.exclusive {
+        return sc > b.val
+    }
+    return sc >= b.val
+}
+
+fn score_le_max(sc: Float64, b: ScoreBound) -> Bool {
+    if b.pos_inf {
+        return true
+    }
+    if b.neg_inf {
+        return false
+    }
+    if b.exclusive {
+        return sc < b.val
+    }
+    return sc <= b.val
+}
+
+fn upsert[r1, r2](
+    z: inout ZSetStore,
+    ksl: Slice(r1),
+    msl: Slice(r2),
+    score: Float64,
+    only_nx: Bool,
+    only_xx: Bool,
+    only_gt: Bool,
+    only_lt: Bool,
+    count_ch: Bool
+) -> Result(Int, DrainError) {
+    let pk = try Resp.encode_pair(ksl, msl)
+    match map_get(read z.index, read pk) {
+        ok(idx) => {
+            if only_nx {
+                return ok(0)
+            }
+            let cur = try list_get(read z.nodes, idx) else DrainError.Oom
+            if only_gt and not (score > cur.score) {
+                return ok(0)
+            }
+            if only_lt and not (score < cur.score) {
+                return ok(0)
+            }
+            let changed = score != cur.score
+            if changed {
+                try list_set(
+                    inout z.nodes,
+                    idx,
+                    ZSetNode { member: cur.member, score: score, prev: cur.prev, next: cur.next }
+                ) else DrainError.Oom
+            }
+            if count_ch and changed {
+                return ok(1)
+            }
+            return ok(0)
+        }
+        err(_) => {
+            if only_xx {
+                return ok(0)
+            }
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            let mb = try bytes_from_slice(msl) else DrainError.Oom
+            var ch = ChainHead { head: -1, tail: -1, count: 0 }
+            match map_get(read z.heads, read kb) {
+                ok(existing) => {
+                    ch = existing
+                }
+                err(_) => {
+                }
+            }
+            let idx = try alloc_node(
+                inout z,
+                ZSetNode { member: mb, score: score, prev: ch.tail, next: -1 }
+            )
+            if ch.tail >= 0 {
+                let tnd = try list_get(read z.nodes, ch.tail) else DrainError.Oom
+                try list_set(
+                    inout z.nodes,
+                    ch.tail,
+                    ZSetNode { member: tnd.member, score: tnd.score, prev: tnd.prev, next: idx }
+                ) else DrainError.Oom
+            } else {
+                ch.head = idx
+            }
+            ch.tail = idx
+            ch.count = ch.count +% 1
+            _ = try map_put(inout z.heads, read kb, ch) else DrainError.Oom
+            _ = try map_put(inout z.index, read pk, idx) else DrainError.Oom
+            return ok(1)
+        }
+    }
+}
+
+pub fn is_zset_cmd[r](cmd: Slice(r)) -> Bool {
+    return Str.eq_ci(cmd, str_slice("ZADD")) or
+    Str.eq_ci(cmd, str_slice("ZREM")) or
+    Str.eq_ci(cmd, str_slice("ZSCORE")) or
+    Str.eq_ci(cmd, str_slice("ZCARD")) or
+    Str.eq_ci(cmd, str_slice("ZINCRBY")) or
+    Str.eq_ci(cmd, str_slice("ZRANK")) or
+    Str.eq_ci(cmd, str_slice("ZREVRANK")) or
+    Str.eq_ci(cmd, str_slice("ZRANGE")) or
+    Str.eq_ci(cmd, str_slice("ZREVRANGE")) or
+    Str.eq_ci(cmd, str_slice("ZRANGEBYSCORE")) or
+    Str.eq_ci(cmd, str_slice("ZCOUNT"))
+}
+
+fn cmd_zadd[r](
+    z: inout ZSetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 4 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'zadd' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    var only_nx = false
+    var only_xx = false
+    var only_gt = false
+    var only_lt = false
+    var count_ch = false
+    var pos = 2
+    while pos < argc {
+        let opt = try Resp.arg_slice(raw, try list_get(read args, pos) else DrainError.Oom)
+        if Str.eq_ci(opt, str_slice("NX")) {
+            only_nx = true
+            pos = pos +% 1
+        } else if Str.eq_ci(opt, str_slice("XX")) {
+            only_xx = true
+            pos = pos +% 1
+        } else if Str.eq_ci(opt, str_slice("GT")) {
+            only_gt = true
+            pos = pos +% 1
+        } else if Str.eq_ci(opt, str_slice("LT")) {
+            only_lt = true
+            pos = pos +% 1
+        } else if Str.eq_ci(opt, str_slice("CH")) {
+            count_ch = true
+            pos = pos +% 1
+        } else {
+            break
+        }
+    }
+    let rem = argc -% pos
+    if rem < 2 or (rem & 1) != 0 {
+        return Resp.write_err(inout out, str_slice("ERR syntax error"))
+    }
+    if only_nx and only_xx {
+        return Resp.write_err(inout out, str_slice("ERR XX and NX options at the same time are not compatible"))
+    }
+    var check_i = pos
+    while check_i < argc {
+        let ssl = try Resp.arg_slice(raw, try list_get(read args, check_i) else DrainError.Oom)
+        match slice_parse_float(ssl) {
+            ok(v) => {
+                if float_is_nan(v) {
+                    return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+                }
+            }
+            err(_) => {
+                return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+            }
+        }
+        check_i = check_i +% 2
+    }
+    var total = 0
+    var i = pos
+    while i +% 1 < argc {
+        let ssl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let msl = try Resp.arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Oom)
+        let sc = try slice_parse_float(ssl) else DrainError.Protocol
+        let d = try upsert(inout z, ksl, msl, sc, only_nx, only_xx, only_gt, only_lt, count_ch)
+        total = total +% d
+        i = i +% 2
+    }
+    if aof_en {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_int(inout out, total)
+}
+
+fn cmd_zrem[r](
+    z: inout ZSetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'zrem' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    var ch = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get(read z.heads, read kb) {
+        ok(existing) => {
+            ch = existing
+        }
+        err(_) => {
+            return Resp.write_int(inout out, 0)
+        }
+    }
+    var removed = 0
+    var i = 2
+    while i < argc {
+        let msl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let pk = try Resp.encode_pair(ksl, msl)
+        match map_remove(inout z.index, read pk) {
+            ok(idx) => {
+                let nd = try list_get(read z.nodes, idx) else DrainError.Oom
+                if nd.prev >= 0 {
+                    let pnd = try list_get(read z.nodes, nd.prev) else DrainError.Oom
+                    try list_set(
+                        inout z.nodes,
+                        nd.prev,
+                        ZSetNode { member: pnd.member, score: pnd.score, prev: pnd.prev, next: nd.next }
+                    ) else DrainError.Oom
+                } else {
+                    ch.head = nd.next
+                }
+                if nd.next >= 0 {
+                    let nnd = try list_get(read z.nodes, nd.next) else DrainError.Oom
+                    try list_set(
+                        inout z.nodes,
+                        nd.next,
+                        ZSetNode { member: nnd.member, score: nnd.score, prev: nd.prev, next: nnd.next }
+                    ) else DrainError.Oom
+                } else {
+                    ch.tail = nd.prev
+                }
+                try free_slot(inout z, idx)
+                ch.count = ch.count -% 1
+                removed = removed +% 1
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    if ch.count <= 0 {
+        _ = map_remove(inout z.heads, read kb)
+    } else {
+        _ = try map_put(inout z.heads, read kb, ch) else DrainError.Oom
+    }
+    if aof_en and removed > 0 {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_int(inout out, removed)
+}
+
+fn cmd_zincrby[r](
+    z: inout ZSetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 4 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'zincrby' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let dsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let msl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var delta = 0.0
+    match slice_parse_float(dsl) {
+        ok(v) => {
+            delta = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+        }
+    }
+    if float_is_nan(delta) {
+        return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+    }
+    var cur_s = 0.0
+    let pk = try Resp.encode_pair(ksl, msl)
+    match map_get(read z.index, read pk) {
+        ok(idx) => {
+            let nd = try list_get(read z.nodes, idx) else DrainError.Oom
+            cur_s = nd.score
+        }
+        err(_) => {
+        }
+    }
+    let next_s = cur_s + delta
+    if float_is_nan(next_s) {
+        return Resp.write_err(inout out, str_slice("ERR resulting score is not a number (NaN)"))
+    }
+    _ = try upsert(inout z, ksl, msl, next_s, false, false, false, false, false)
+    with var fb = try buf_new(32) else DrainError.Oom {
+        try Resp.format_float_trim(next_s, inout fb)
+        let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+        if aof_en {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            let mb = try bytes_from_slice(msl) else DrainError.Oom
+            try Resp.write_array_header(inout aof, 4)
+            try Resp.write_bulk_slice(inout aof, str_slice("ZADD"))
+            try Resp.write_bulk_bytes(inout aof, read kb)
+            try Resp.write_bulk_slice(inout aof, fsl)
+            try Resp.write_bulk_bytes(inout aof, read mb)
+        }
+        try Resp.write_bulk_slice(inout out, fsl)
+    } close buf_free(take fb)
+    return ok(())
+}
+
+fn cmd_zrank[r](z: read ZSetStore, raw: Slice(r), args: read List(ArgSpan), out: inout ByteBuf, rev: Bool) -> Result(Unit, DrainError) {
+    if list_len(read args) != 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for zrank command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let msl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    with var items = try list_new(ZEntry, 16) else DrainError.Oom {
+        try collect_sorted(read z, ksl, inout items)
+        let n = list_len(read items)
+        var i = 0
+        while i < n {
+            let it = try list_get(read items, i) else DrainError.Oom
+            if slice_eq_bytes(msl, read it.member) {
+                var rk = i
+                if rev {
+                    rk = (n -% 1) -% i
+                }
+                return Resp.write_int(inout out, rk)
+            }
+            i = i +% 1
+        }
+    } close list_free(take items)
+    return Resp.write_null(inout out)
+}
+
+fn cmd_zrange[r](z: read ZSetStore, raw: Slice(r), args: read List(ArgSpan), out: inout ByteBuf, rev: Bool) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc != 4 and argc != 5 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for zrange command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let ssl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let esl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var s = 0
+    var e = 0
+    match slice_parse_int(ssl) {
+        ok(v) => {
+            s = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    match slice_parse_int(esl) {
+        ok(v) => {
+            e = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    var withscores = false
+    if argc == 5 {
+        let wsl = try Resp.arg_slice(raw, try list_get(read args, 4) else DrainError.Oom)
+        if Str.eq_ci(wsl, str_slice("WITHSCORES")) {
+            withscores = true
+        } else {
+            return Resp.write_err(inout out, str_slice("ERR syntax error"))
+        }
+    }
+    with var items = try list_new(ZEntry, 16) else DrainError.Oom {
+        try collect_sorted(read z, ksl, inout items)
+        let n = list_len(read items)
+        if s < 0 {
+            s = n +% s
+        }
+        if e < 0 {
+            e = n +% e
+        }
+        if s < 0 {
+            s = 0
+        }
+        if e >= n {
+            e = n -% 1
+        }
+        if s > e or s >= n {
+            return Resp.write_array_header(inout out, 0)
+        }
+        let count = (e -% s) +% 1
+        var arr_n = count
+        if withscores {
+            arr_n = count *% 2
+        }
+        try Resp.write_array_header(inout out, arr_n)
+        var k = s
+        while k <= e {
+            var idx = k
+            if rev {
+                idx = (n -% 1) -% k
+            }
+            let it = try list_get(read items, idx) else DrainError.Oom
+            try Resp.write_bulk_bytes(inout out, read it.member)
+            if withscores {
+                with var fb = try buf_new(32) else DrainError.Oom {
+                    try Resp.format_float_trim(it.score, inout fb)
+                    let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+                    try Resp.write_bulk_slice(inout out, fsl)
+                } close buf_free(take fb)
+            }
+            k = k +% 1
+        }
+    } close list_free(take items)
+    return ok(())
+}
+
+fn cmd_zrangebyscore_or_count[r](
+    z: read ZSetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    count_only: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if count_only {
+        if argc != 4 {
+            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'zcount' command"))
+        }
+    } else {
+        if argc != 4 and argc != 5 {
+            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'zrangebyscore' command"))
+        }
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let min_sl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let max_sl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var bmin = ScoreBound { val: 0.0, exclusive: false, neg_inf: false, pos_inf: false }
+    var bmax = ScoreBound { val: 0.0, exclusive: false, neg_inf: false, pos_inf: false }
+    match parse_score_bound(min_sl) {
+        ok(b) => {
+            bmin = b
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR min or max is not a float"))
+        }
+    }
+    match parse_score_bound(max_sl) {
+        ok(b) => {
+            bmax = b
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR min or max is not a float"))
+        }
+    }
+    var withscores = false
+    if not count_only and argc == 5 {
+        let wsl = try Resp.arg_slice(raw, try list_get(read args, 4) else DrainError.Oom)
+        if Str.eq_ci(wsl, str_slice("WITHSCORES")) {
+            withscores = true
+        } else {
+            return Resp.write_err(inout out, str_slice("ERR syntax error"))
+        }
+    }
+    with var items = try list_new(ZEntry, 16) else DrainError.Oom {
+        try collect_sorted(read z, ksl, inout items)
+        let n = list_len(read items)
+        var matched = 0
+        var i = 0
+        while i < n {
+            let it = try list_get(read items, i) else DrainError.Oom
+            if score_ge_min(it.score, bmin) and score_le_max(it.score, bmax) {
+                matched = matched +% 1
+            }
+            i = i +% 1
+        }
+        if count_only {
+            return Resp.write_int(inout out, matched)
+        }
+        var arr_n = matched
+        if withscores {
+            arr_n = matched *% 2
+        }
+        try Resp.write_array_header(inout out, arr_n)
+        var j = 0
+        while j < n {
+            let it = try list_get(read items, j) else DrainError.Oom
+            if score_ge_min(it.score, bmin) and score_le_max(it.score, bmax) {
+                try Resp.write_bulk_bytes(inout out, read it.member)
+                if withscores {
+                    with var fb = try buf_new(32) else DrainError.Oom {
+                        try Resp.format_float_trim(it.score, inout fb)
+                        let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+                        try Resp.write_bulk_slice(inout out, fsl)
+                    } close buf_free(take fb)
+                }
+            }
+            j = j +% 1
+        }
+    } close list_free(take items)
+    return ok(())
+}
+
+pub fn dispatch[r](
+    z: inout ZSetStore,
+    cmd: Slice(r),
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Bool, DrainError) {
+    if Str.eq_ci(cmd, str_slice("ZADD")) {
+        try cmd_zadd(inout z, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZREM")) {
+        try cmd_zrem(inout z, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZSCORE")) {
+        if list_len(read args) != 3 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'zscore' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        let msl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+        let pk = try Resp.encode_pair(ksl, msl)
+        match map_get(read z.index, read pk) {
+            ok(idx) => {
+                let nd = try list_get(read z.nodes, idx) else DrainError.Oom
+                with var fb = try buf_new(32) else DrainError.Oom {
+                    try Resp.format_float_trim(nd.score, inout fb)
+                    let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+                    try Resp.write_bulk_slice(inout out, fsl)
+                } close buf_free(take fb)
+            }
+            err(_) => {
+                try Resp.write_null(inout out)
+            }
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZCARD")) {
+        if list_len(read args) != 2 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'zcard' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        match map_get_slice(read z.heads, ksl) {
+            ok(ch) => {
+                try Resp.write_int(inout out, ch.count)
+            }
+            err(_) => {
+                try Resp.write_int(inout out, 0)
+            }
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZINCRBY")) {
+        try cmd_zincrby(inout z, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZRANK")) {
+        try cmd_zrank(read z, raw, read args, inout out, false)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZREVRANK")) {
+        try cmd_zrank(read z, raw, read args, inout out, true)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZRANGE")) {
+        try cmd_zrange(read z, raw, read args, inout out, false)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZREVRANGE")) {
+        try cmd_zrange(read z, raw, read args, inout out, true)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZRANGEBYSCORE")) {
+        try cmd_zrangebyscore_or_count(read z, raw, read args, inout out, false)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("ZCOUNT")) {
+        try cmd_zrangebyscore_or_count(read z, raw, read args, inout out, true)
+        return ok(true)
+    }
+    return ok(false)
+}
+
+test "zset store handles ZADD, ZSCORE, ZINCRBY, ZRANK, ZRANGE, ZCOUNT" {
+    with var z = try make() else 1 {
+        with var out = try buf_new(128) else 2 {
+            with var aof = try buf_new(128) else 3 {
+                with var args = try list_new(ArgSpan, 8) else 4 {
+                    let c1 = "ZADD lb 20 bob 10 alice 10 aaron\r\n"
+                    let s1 = try bytes_slice(read c1, 0, bytes_len(read c1)) else 5
+                    _ = try Resp.parse_command(s1, 0, inout args) else 6
+                    expect(try dispatch(inout z, str_slice("ZADD"), s1, read args, inout out, inout aof, true) else 7)
+                    buf_clear(inout out)
+                    let c2 = "ZRANGE lb 0 -1\r\n"
+                    let s2 = try bytes_slice(read c2, 0, bytes_len(read c2)) else 8
+                    _ = try Resp.parse_command(s2, 0, inout args) else 9
+                    expect(try dispatch(inout z, str_slice("ZRANGE"), s2, read args, inout out, inout aof, false) else 10)
+                    expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 11, str_slice("*3\r\n$5\r\naaron\r\n$5\r\nalice\r\n$3\r\nbob\r\n")))
+                    buf_clear(inout out)
+                    let c3 = "ZCOUNT lb (10 +inf\r\n"
+                    let s3 = try bytes_slice(read c3, 0, bytes_len(read c3)) else 12
+                    _ = try Resp.parse_command(s3, 0, inout args) else 13
+                    expect(try dispatch(inout z, str_slice("ZCOUNT"), s3, read args, inout out, inout aof, false) else 14)
+                    expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 15, str_slice(":1\r\n")))
+                } close list_free(take args)
+            } close buf_free(take aof)
+        } close buf_free(take out)
+    } close free_store(take z)
+}

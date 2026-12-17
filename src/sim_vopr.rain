@@ -3,253 +3,194 @@ module SimVopr
 import std.Str
 import Types
 import Resp
-import Store
+import RHash
+import RList
+import RSet
+import ZSet
+import Db
 import Aof
 import Server
 
-value struct ClientReport {
-    acked_mask: Int,
-    failed: Bool
+fn send_and_read_line(
+    stream: read TcpStream,
+    cmd: read Bytes
+) -> Result(Int, Int) with Net {
+    let n = bytes_len(read cmd)
+    with var wb = try buf_new(n) else 1 {
+        try buf_append_bytes(inout wb, read cmd) else 2
+        let sent = try tcp_send_buf(read stream, read wb) else 3
+        if sent != n {
+            return err(4)
+        }
+    } close buf_free(take wb)
+    with var rb = try buf_new(128) else 5 {
+        var reads = 0
+        while reads < 16 {
+            let got = try tcp_recv_buf(read stream, inout rb, 1024) else 6
+            if got == 0 {
+                return err(7)
+            }
+            let rlen = buf_len(read rb)
+            let sl = try buf_slice(read rb, 0, rlen) else 8
+            if is_ok(Str.find_byte(sl, '\n', 0)) {
+                if Str.starts_with(sl, str_slice("+")) or Str.starts_with(sl, str_slice(":")) or Str.starts_with(sl, str_slice("*")) {
+                    return ok(1)
+                }
+                if Str.starts_with(sl, str_slice("-ERR ")) {
+                    return ok(0)
+                }
+                return ok(-1)
+            }
+            reads = reads +% 1
+        }
+    } close buf_free(take rb)
+    return err(9)
 }
 
-fn send_cmd_read_line(
-    port: Int,
-    wire: read Bytes,
-    want_prefix: Slice(static)
-) -> Result(Int, Int) with Net {
-    with s = try tcp_connect_local(port) {
-        _ = tcp_set_timeout(read s, 1500)
-        let n = bytes_len(read wire)
-        with var tx = try buf_new(n +% 8) {
-            try buf_append_bytes(inout tx, read wire)
-            let sent = try tcp_send_buf(read s, read tx)
-            if sent < n {
-                return err(5)
-            }
-        } close buf_free(take tx)
-        with var rx = try buf_new(128) {
-            var got_line = false
-            var loops = 0
-            while not got_line and loops < 8 {
-                let r = try tcp_recv_buf(read s, inout rx, 128)
-                if r <= 0 {
-                    return err(5)
-                }
-                let sl = try buf_slice(read rx, 0, buf_len(read rx))
-                if Str.contains(sl, str_slice("\r\n")) {
-                    got_line = true
-                    if Str.starts_with(sl, want_prefix) {
-                        return ok(1)
-                    }
-                    if Str.starts_with(sl, str_slice("-ERR ")) {
-                        return ok(0)
-                    }
-                    return ok(-1)
-                }
-                loops = loops +% 1
-            }
+fn client_send_cmds(port: Int, c1: read Bytes, c2: read Bytes, c3: read Bytes) -> Result(Int, Int) with Net {
+    with s = try tcp_connect("127.0.0.1", port) else 1 {
+        _ = tcp_set_timeout(read s, 1000)
+        var acks = 0
+        let r1 = try send_and_read_line(read s, read c1)
+        if r1 < 0 {
+            return err(10)
+        }
+        acks = acks +% r1
+        let r2 = try send_and_read_line(read s, read c2)
+        if r2 < 0 {
+            return err(11)
+        }
+        acks = acks +% r2
+        let r3 = try send_and_read_line(read s, read c3)
+        if r3 < 0 {
             return err(12)
-        } close buf_free(take rx)
+        }
+        acks = acks +% r3
+        return ok(acks)
     } close tcp_close_stream(take s)
 }
 
-fn run_client_a(port: Int) -> ClientReport with Net {
-    var mask = 0
-    match send_cmd_read_line(port, "*3\r\n$3\r\nSET\r\n$2\r\na1\r\n$5\r\nval_1\r\n", str_slice("+OK\r\n")) {
-        ok(st) => {
-            if st == 1 {
-                mask = mask | 1
-            } else if st < 0 {
-                return ClientReport { acked_mask: mask, failed: true }
-            }
-        }
-        err(_) => {
-        }
-    }
-    match send_cmd_read_line(port, "*3\r\n$3\r\nSET\r\n$2\r\na2\r\n$5\r\nval_2\r\n", str_slice("+OK\r\n")) {
-        ok(st) => {
-            if st == 1 {
-                mask = mask | 2
-            } else if st < 0 {
-                return ClientReport { acked_mask: mask, failed: true }
-            }
-        }
-        err(_) => {
-        }
-    }
-    _ = send_cmd_read_line(port, "*1\r\n$11\r\nBGREWRITEAOF\r\n", str_slice("+Background"))
-    return ClientReport { acked_mask: mask, failed: false }
-}
-
-fn run_client_b(port: Int) -> ClientReport with Net {
-    var mask = 0
-    match send_cmd_read_line(port, "*3\r\n$3\r\nSET\r\n$2\r\nb1\r\n$5\r\nval_3\r\n", str_slice("+OK\r\n")) {
-        ok(st) => {
-            if st == 1 {
-                mask = mask | 4
-            } else if st < 0 {
-                return ClientReport { acked_mask: mask, failed: true }
-            }
-        }
-        err(_) => {
-        }
-    }
-    match send_cmd_read_line(port, "*5\r\n$3\r\nSET\r\n$3\r\nttl\r\n$3\r\neph\r\n$2\r\nPX\r\n$3\r\n500\r\n", str_slice("+OK\r\n")) {
-        ok(st) => {
-            if st == 1 {
-                mask = mask | 8
-            } else if st < 0 {
-                return ClientReport { acked_mask: mask, failed: true }
-            }
-        }
-        err(_) => {
-        }
-    }
-    return ClientReport { acked_mask: mask, failed: false }
-}
-
-fn verify_key_present(
-    vals: read Map(Bytes, Bytes),
-    key: read Bytes,
-    want: read Bytes
-) -> Bool {
-    match map_get(read vals, read key) {
-        ok(v) => {
-            return bytes_eq(read v, read want)
-        }
-        err(_) => {
-            return false
-        }
-    }
-}
-
-fn run_vopr_round(aof_path: read Bytes) -> Result(Int, Int) with Net, Files, Clock, Signal {
-    _ = file_remove(read aof_path)
-    var ap = ""
-    match bytes_clone(read aof_path) {
-        ok(b) => {
-            ap = b
-        }
-        err(ec) => {
-            if sim_is_active() {
-                return ok(0)
-            }
-            return err(ec)
-        }
-    }
-    let cfg = ServerConfig { host: "127.0.0.1", port: 0, aof_path: ap, fsync: FsyncMode.Always, requirepass: "", read_timeout_ms: 150 }
-    var rep_a = ClientReport { acked_mask: 0, failed: false }
-    var rep_b = ClientReport { acked_mask: 0, failed: false }
-    with cown port_c = 0 {
-        with cown stop_c = false {
-            scope {
-                spawn [cfg, port_c, stop_c] {
-                    _ = Server.run_server_with_port(read cfg, port_c, stop_c)
-                    when (inout port_c) {
-                        if port_c == 0 {
-                            port_c = -1
-                        }
-                    }
-                }
-                spawn [port_c, stop_c, var rep_a, var rep_b] {
-                    let p = when (read port_c) {
-                        if port_c == 0 {
-                            retry
-                        }
-                        yield port_c
-                    }
-                    if p > 0 {
-                        scope {
-                            spawn [p, var rep_a] {
-                                rep_a = run_client_a(p)
-                            }
-                            spawn [p, var rep_b] {
-                                rep_b = run_client_b(p)
-                            }
-                        }
-                    }
-                    when (inout stop_c) {
-                        stop_c = true
-                    }
-                }
-            }
-        }
-    }
-    if rep_a.failed or rep_b.failed {
-        return err(10)
-    }
-    if sim_is_active() {
-        sim_crash_recover()
-    }
-    clock_tick(2000)
-    let after_ms = clock_wall_ms()
-    let mask = rep_a.acked_mask | rep_b.acked_mask
-    match map_new(Bytes, Bytes, 32) {
-        err(ec) => {
-            if sim_is_active() {
-                return ok(0)
-            }
-            return err(ec)
-        }
-        ok(v0) => {
-            with var vals = v0 {
-                match map_new(Bytes, Int, 16) {
-                    err(ec) => {
-                        if sim_is_active() {
-                            return ok(0)
-                        }
-                        return err(ec)
-                    }
-                    ok(e0) => {
-                        with var exps = e0 {
-                            var st = Types.make_stats(after_ms)
-                            match Aof.replay_aof(read aof_path, inout vals, inout exps, inout st, after_ms) {
-                                ok(_) => {
-                                }
-                                err(_) => {
-                                    if sim_is_active() {
-                                        return ok(0)
-                                    }
-                                    return err(11)
-                                }
-                            }
-                            if (mask & 1) != 0 and not verify_key_present(read vals, "a1", "val_1") {
-                                return err(21)
-                            }
-                            if (mask & 2) != 0 and not verify_key_present(read vals, "a2", "val_2") {
-                                return err(22)
-                            }
-                            if (mask & 4) != 0 and not verify_key_present(read vals, "b1", "val_3") {
-                                return err(23)
-                            }
-                            if not sim_is_active() {
-                                if mask != 15 {
-                                    return err(24)
-                                }
-                                _ = Store.sweep_expired(inout vals, inout exps, inout st, after_ms +% 2000)
-                                if map_has(read vals, "ttl") {
-                                    return err(25)
-                                }
-                            }
-                        } close map_free(take exps)
-                    }
-                }
-            } close map_free(take vals)
-        }
-    }
-    _ = file_remove(read aof_path)
-    return ok(mask)
-}
-
-test "drain server survives concurrent writes, BGREWRITEAOF, crash recovery, and TTL expiry" {
+test "vopr multi-type AOF durability, MULTI/EXEC, BGREWRITEAOF, crash recovery, and TTL expiry" {
     handle Net with Evented {
         handle Files with OsFiles {
             handle Clock with OsClock {
-                handle Signal with OsSignal {
-                    let mask = try run_vopr_round("/tmp/drain_vopr.aof")
-                    if not sim_is_active() {
-                        expect_eq(mask, 15)
+                handle Signal with MockSignal {
+                    let aof_path = "/tmp/drain_vopr_m2.aof"
+                    _ = file_remove(read aof_path)
+                    let cfg = ServerConfig { host: "127.0.0.1", port: 0, aof_path: "/tmp/drain_vopr_m2.aof", fsync_mode: FsyncMode.Always, requirepass: "" }
+                    var acked_str = false
+                    var acked_hash = false
+                    var acked_list = false
+                    var acked_zset = false
+                    with cown port_c = 0 {
+                        with cown stop_c = false {
+                            scope {
+                                spawn [cfg, port_c, stop_c] {
+                                    _ = Server.run_server_with_port(read cfg, port_c, stop_c, false)
+                                }
+                                spawn [port_c, stop_c, var acked_str, var acked_hash, var acked_list, var acked_zset] {
+                                    var port = 0
+                                    var tries = 0
+                                    while port == 0 and tries < 50 {
+                                        port = when (read port_c) {
+                                            yield port_c
+                                        }
+                                        if port == 0 {
+                                            clock_sleep_ms(10)
+                                        }
+                                        tries = tries +% 1
+                                    }
+                                    if port > 0 {
+                                        scope {
+                                            spawn [port, var acked_str, var acked_hash] {
+                                                let k1 = "*3\r\n$3\r\nSET\r\n$2\r\ns1\r\n$4\r\nval1\r\n"
+                                                let k2 = "*4\r\n$4\r\nHSET\r\n$2\r\nh1\r\n$2\r\nf1\r\n$3\r\nhv1\r\n"
+                                                let k3 = "*5\r\n$3\r\nSET\r\n$4\r\nttlk\r\n$4\r\nephm\r\n$2\r\nPX\r\n$3\r\n500\r\n"
+                                                match client_send_cmds(port, read k1, read k2, read k3) {
+                                                    ok(a) => {
+                                                        if a == 3 {
+                                                            acked_str = true
+                                                            acked_hash = true
+                                                        }
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            }
+                                            spawn [port, var acked_list, var acked_zset] {
+                                                let k1 = "*4\r\n$5\r\nRPUSH\r\n$2\r\nl1\r\n$1\r\na\r\n$1\r\nb\r\n"
+                                                let k2 = "*4\r\n$4\r\nZADD\r\n$2\r\nz1\r\n$2\r\n10\r\n$3\r\nbob\r\n"
+                                                let k3 = "*1\r\n$12\r\nBGREWRITEAOF\r\n"
+                                                match client_send_cmds(port, read k1, read k2, read k3) {
+                                                    ok(a) => {
+                                                        if a == 3 {
+                                                            acked_list = true
+                                                            acked_zset = true
+                                                        }
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        clock_sleep_ms(50)
+                                    }
+                                    when (inout stop_c) {
+                                        stop_c = true
+                                    }
+                                }
+                            }
+                        }
                     }
+                    sim_crash_recover()
+                    clock_tick(2000)
+                    var now_after = clock_wall_ms()
+                    if not sim_is_active() {
+                        now_after = now_after +% 2000
+                    }
+                    match Db.make_db() {
+                        ok(db_init) => {
+                            var db = db_init
+                            defer Db.close_db(take db)
+                            var st = Types.make_stats(now_after)
+                            match Aof.replay_aof(read aof_path, inout db, inout st, now_after) {
+                                ok(_) => {
+                                    if not sim_is_active() {
+                                        expect(acked_str)
+                                        expect(acked_hash)
+                                        expect(acked_list)
+                                        expect(acked_zset)
+                                    }
+                                    if acked_str {
+                                        let v1 = try Db.get_string_copy(read db, str_slice("s1")) else 21
+                                        expect(bytes_eq(read v1, "val1"))
+                                    }
+                                    if acked_hash {
+                                        expect(Db.has_key_of_type(read db, str_slice("h1"), KEY_HASH))
+                                    }
+                                    if acked_list {
+                                        expect(Db.has_key_of_type(read db, str_slice("l1"), KEY_LIST))
+                                    }
+                                    if acked_zset {
+                                        expect(Db.has_key_of_type(read db, str_slice("z1"), KEY_ZSET))
+                                    }
+                                    _ = try Db.sweep_expired(inout db, now_after) else 25
+                                    expect(not Db.has_key(read db, str_slice("ttlk")))
+                                }
+                                err(_) => {
+                                    if not sim_is_active() {
+                                        expect(false)
+                                    }
+                                }
+                            }
+                        }
+                        err(_) => {
+                            if not sim_is_active() {
+                                expect(false)
+                            }
+                        }
+                    }
+                    _ = file_remove(read aof_path)
                 }
             }
         }

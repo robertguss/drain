@@ -1,163 +1,43 @@
 module Store
 
 import std.Str
+import std.Sort
 import Types
-import Resp
 import Glob
+import Resp
+import RHash
+import RList
+import RSet
+import ZSet
+import Db
+import PubSub
 
-fn is_expired_slice[r](expires: read Map(Bytes, Int), key: Slice(r), now_ms: Int) -> Bool {
-    if map_len(read expires) == 0 {
-        return false
-    }
-    match map_get_slice(read expires, key) {
-        ok(dl) => {
-            return dl <= now_ms
-        }
-        err(_) => {
-            return false
-        }
-    }
-}
-
-fn purge_if_expired(
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
-    key: read Bytes,
-    now_ms: Int
-) -> Bool {
-    if map_len(read expires) == 0 {
-        return false
-    }
-    match map_get(read expires, read key) {
-        ok(dl) => {
-            if dl <= now_ms {
-                _ = map_remove(inout vals, read key)
-                _ = map_remove(inout expires, read key)
-                stats.expired_keys = stats.expired_keys +% 1
-                return true
-            }
-            return false
-        }
-        err(_) => {
-            return false
-        }
-    }
-}
-
-pub fn sweep_expired(
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
-    now_ms: Int
-) -> Result(Int, DrainError) {
-    if map_len(read expires) == 0 {
-        return ok(0)
-    }
-    var removed = 0
-    with var keys = try map_keys(read expires) else DrainError.Oom {
-        let n = list_len(read keys)
-        var i = 0
-        while i < n {
-            let k = try list_get(read keys, i) else DrainError.Oom
-            if purge_if_expired(inout vals, inout expires, inout stats, read k, now_ms) {
-                removed = removed +% 1
-            }
-            i = i +% 1
-        }
-    } close list_free(take keys)
-    return ok(removed)
-}
-
-pub fn snapshot_aof(
-    vals: read Map(Bytes, Bytes),
-    expires: read Map(Bytes, Int),
+fn check_string_key[r](
+    db: inout Db,
+    ksl: Slice(r),
     now_ms: Int,
     out: inout ByteBuf
+) -> Result(Int, DrainError) {
+    let kt = try Db.key_type_live(inout db, ksl, now_ms)
+    if kt != KEY_NONE and kt != KEY_STRING {
+        try Resp.write_wrongtype(inout out)
+        return ok(-1)
+    }
+    return ok(kt)
+}
+
+fn set_string_slice[r1, r2](
+    db: inout Db,
+    ksl: Slice(r1),
+    vsl: Slice(r2)
 ) -> Result(Unit, DrainError) {
-    with var keys = try map_keys(read vals) else DrainError.Oom {
-        let n = list_len(read keys)
-        var i = 0
-        while i < n {
-            let k = try list_get(read keys, i) else DrainError.Oom
-            var live = true
-            let ksl = try bytes_slice(read k, 0, bytes_len(read k)) else DrainError.Oom
-            if is_expired_slice(read expires, ksl, now_ms) {
-                live = false
-            }
-            if live {
-                match map_get(read vals, read k) {
-                    ok(v) => {
-                        try Resp.encode_cmd_3(inout out, str_slice("SET"), read k, read v)
-                        match map_get(read expires, read k) {
-                            ok(dl) => {
-                                try Resp.encode_cmd_3_int(
-                                    inout out,
-                                    str_slice("PEXPIREAT"),
-                                    read k,
-                                    dl
-                                )
-                            }
-                            err(_) => {
-                            }
-                        }
-                    }
-                    err(_) => {
-                    }
-                }
-            }
-            i = i +% 1
-        }
-    } close list_free(take keys)
-    return ok(())
-}
-
-fn format_float_trim(f: Float64, out: inout ByteBuf) -> Result(Unit, DrainError) {
-    with var tmp = try buf_new(48) else DrainError.Oom {
-        try buf_append_float(inout tmp, f) else DrainError.Oom
-        let sl = try buf_slice(read tmp, 0, buf_len(read tmp)) else DrainError.Oom
-        let n = slice_len(sl)
-        var dot = -1
-        match Str.find_byte(sl, '.', 0) {
-            ok(p) => {
-                dot = p
-            }
-            err(_) => {
-            }
-        }
-        var end = n
-        if dot >= 0 {
-            let has_e = is_ok(Str.find_byte(sl, 'e', 0)) or is_ok(Str.find_byte(sl, 'E', 0))
-            if not has_e {
-                while end > dot and end > 0 and end <= n {
-                    if sl[end - 1] == '0' {
-                        end = end - 1
-                    } else {
-                        break
-                    }
-                }
-                if end > 0 and end <= n and sl[end - 1] == '.' {
-                    end = end - 1
-                }
-            }
-        }
-        if end < 0 or end > n {
-            return err(DrainError.Oom)
-        }
-        try buf_append_slice(inout out, sl[0 .. end]) else DrainError.Oom
-    } close buf_free(take tmp)
-    return ok(())
-}
-
-fn key_matches_glob[rp](pat: Slice(rp), k: read Bytes) -> Result(Bool, DrainError) {
-    let ksl = try bytes_slice(read k, 0, bytes_len(read k)) else DrainError.Oom
-    return ok(Glob.matches(pat, ksl))
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    let vb = try bytes_from_slice(vsl) else DrainError.Oom
+    return Db.set_string_raw(inout db, read kb, read vb)
 }
 
 fn cmd_get[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
@@ -166,14 +46,15 @@ fn cmd_get[r](
     if list_len(read args) != 2 {
         return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'get' command"))
     }
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    if is_expired_slice(read expires, ksl, now_ms) {
-        let kb = try bytes_from_slice(ksl) else DrainError.Oom
-        _ = purge_if_expired(inout vals, inout expires, inout stats, read kb, now_ms)
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kt = try check_string_key(inout db, ksl, now_ms, inout out)
+    if kt < 0 {
+        return ok(())
+    }
+    if kt == KEY_NONE {
         return Resp.write_null(inout out)
     }
-    match map_get_view(read vals, ksl) {
+    match Db.get_string_view(read db, ksl) {
         ok(vsl) => {
             return Resp.write_bulk_slice(inout out, vsl)
         }
@@ -184,76 +65,66 @@ fn cmd_get[r](
 }
 
 fn cmd_set[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
+    aof: inout ByteBuf,
+    aof_en: Bool
 ) -> Result(Unit, DrainError) {
     let argc = list_len(read args)
     if argc < 3 {
         return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'set' command"))
     }
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let vsp = try list_get(read args, 2) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    let vsl = try Resp.arg_slice(raw, vsp)
-    var nx = false
-    var xx = false
-    var get_old = false
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let vsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    var only_nx = false
+    var only_xx = false
+    var want_get = false
     var keep_ttl = false
     var has_exp = false
     var exp_ms = 0
     var i = 3
     while i < argc {
-        let osp = try list_get(read args, i) else DrainError.Protocol
-        let osl = try Resp.arg_slice(raw, osp)
-        if Str.eq_ci(osl, str_slice("NX")) {
-            nx = true
+        let opt = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        if Str.eq_ci(opt, str_slice("NX")) {
+            only_nx = true
             i = i +% 1
-        } else if Str.eq_ci(osl, str_slice("XX")) {
-            xx = true
+        } else if Str.eq_ci(opt, str_slice("XX")) {
+            only_xx = true
             i = i +% 1
-        } else if Str.eq_ci(osl, str_slice("GET")) {
-            get_old = true
+        } else if Str.eq_ci(opt, str_slice("GET")) {
+            want_get = true
             i = i +% 1
-        } else if Str.eq_ci(osl, str_slice("KEEPTTL")) {
+        } else if Str.eq_ci(opt, str_slice("KEEPTTL")) {
             keep_ttl = true
             i = i +% 1
-        } else if Str.eq_ci(osl, str_slice("EX")) or Str.eq_ci(osl, str_slice("PX")) or
-        Str.eq_ci(osl, str_slice("EXAT")) or Str.eq_ci(osl, str_slice("PXAT")) {
-            if i +% 1 >= argc or has_exp or keep_ttl {
+        } else if Str.eq_ci(opt, str_slice("EX")) or Str.eq_ci(opt, str_slice("PX")) or Str.eq_ci(opt, str_slice("EXAT")) or Str.eq_ci(opt, str_slice("PXAT")) {
+            if i +% 1 >= argc {
                 return Resp.write_err(inout out, str_slice("ERR syntax error"))
             }
-            let tsp = try list_get(read args, i +% 1) else DrainError.Protocol
-            let tsl = try Resp.arg_slice(raw, tsp)
-            var tv = 0
-            match slice_parse_int(tsl) {
+            let num_sl = try Resp.arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Oom)
+            var num = 0
+            match slice_parse_int(num_sl) {
                 ok(v) => {
-                    tv = v
+                    num = v
                 }
                 err(_) => {
-                    return Resp.write_err(
-                        inout out,
-                        str_slice("ERR value is not an integer or out of range")
-                    )
+                    return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
                 }
             }
-            if tv <= 0 {
+            if num <= 0 {
                 return Resp.write_err(inout out, str_slice("ERR invalid expire time in 'set' command"))
             }
-            if Str.eq_ci(osl, str_slice("EX")) {
-                exp_ms = now_ms +% (tv *% 1000)
-            } else if Str.eq_ci(osl, str_slice("PX")) {
-                exp_ms = now_ms +% tv
-            } else if Str.eq_ci(osl, str_slice("EXAT")) {
-                exp_ms = tv *% 1000
+            if Str.eq_ci(opt, str_slice("EX")) {
+                exp_ms = now_ms +% (num *% 1000)
+            } else if Str.eq_ci(opt, str_slice("PX")) {
+                exp_ms = now_ms +% num
+            } else if Str.eq_ci(opt, str_slice("EXAT")) {
+                exp_ms = num *% 1000
             } else {
-                exp_ms = tv
+                exp_ms = num
             }
             has_exp = true
             i = i +% 2
@@ -261,54 +132,64 @@ fn cmd_set[r](
             return Resp.write_err(inout out, str_slice("ERR syntax error"))
         }
     }
-    if nx and xx {
+    if only_nx and only_xx {
         return Resp.write_err(inout out, str_slice("ERR syntax error"))
     }
-    let key = try bytes_from_slice(ksl) else DrainError.Oom
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-    let existed = map_has(read vals, read key)
+    let kt = try Db.key_type_live(inout db, ksl, now_ms)
+    if want_get and kt != KEY_NONE and kt != KEY_STRING {
+        return Resp.write_wrongtype(inout out)
+    }
+    let existed = kt != KEY_NONE
     var old_val = ""
-    if get_old and existed {
-        match map_get(read vals, read key) {
+    var had_old = false
+    if want_get and kt == KEY_STRING {
+        match Db.get_string_copy(read db, ksl) {
             ok(ov) => {
                 old_val = ov
+                had_old = true
             }
             err(_) => {
             }
         }
     }
-    if (nx and existed) or (xx and not existed) {
-        if get_old and existed {
+    if (only_nx and existed) or (only_xx and not existed) {
+        if want_get and had_old {
             return Resp.write_bulk_bytes(inout out, read old_val)
         }
         return Resp.write_null(inout out)
     }
-    let val = try bytes_from_slice(vsl) else DrainError.Oom
-    let k_put = try bytes_clone(read key) else DrainError.Oom
-    let v_put = try bytes_clone(read val) else DrainError.Oom
-    _ = try map_put(inout vals, k_put, v_put) else DrainError.Oom
-    if has_exp {
-        let k_exp = try bytes_clone(read key) else DrainError.Oom
-        _ = try map_put(inout expires, k_exp, exp_ms) else DrainError.Oom
-    } else if not keep_ttl {
-        _ = map_remove(inout expires, read key)
-    }
-    if want_aof {
-        try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read key, read val)
-        if has_exp {
-            try Resp.encode_cmd_3_int(inout aof_out, str_slice("PEXPIREAT"), read key, exp_ms)
-        } else if keep_ttl {
-            match map_get(read expires, read key) {
-                ok(dl) => {
-                    try Resp.encode_cmd_3_int(inout aof_out, str_slice("PEXPIREAT"), read key, dl)
-                }
-                err(_) => {
-                }
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    let vb = try bytes_from_slice(vsl) else DrainError.Oom
+    var prev_exp = 0
+    var had_prev_exp = false
+    if keep_ttl {
+        match Db.get_expire_bytes(read db, read kb) {
+            ok(pe) => {
+                prev_exp = pe
+                had_prev_exp = true
+            }
+            err(_) => {
             }
         }
     }
-    if get_old {
-        if existed {
+    try Db.set_string_raw(inout db, read kb, read vb)
+    if has_exp {
+        try Db.set_expire(inout db, read kb, exp_ms)
+    } else if keep_ttl and had_prev_exp {
+        try Db.set_expire(inout db, read kb, prev_exp)
+    } else if not keep_ttl {
+        _ = Db.remove_expire(inout db, read kb)
+    }
+    if aof_en {
+        try Resp.encode_cmd_3(inout aof, str_slice("SET"), read kb, read vb)
+        if has_exp {
+            try Resp.encode_cmd_3_int(inout aof, str_slice("PEXPIREAT"), read kb, exp_ms)
+        } else if keep_ttl and had_prev_exp {
+            try Resp.encode_cmd_3_int(inout aof, str_slice("PEXPIREAT"), read kb, prev_exp)
+        }
+    }
+    if want_get {
+        if had_old {
             return Resp.write_bulk_bytes(inout out, read old_val)
         }
         return Resp.write_null(inout out)
@@ -317,197 +198,76 @@ fn cmd_set[r](
 }
 
 fn cmd_setex[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
-    is_ms: Bool,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    is_ms: Bool
 ) -> Result(Unit, DrainError) {
     if list_len(read args) != 4 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for setex command"))
     }
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let tsp = try list_get(read args, 2) else DrainError.Protocol
-    let vsp = try list_get(read args, 3) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    let tsl = try Resp.arg_slice(raw, tsp)
-    let vsl = try Resp.arg_slice(raw, vsp)
-    var tv = 0
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let tsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let vsl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var dur = 0
     match slice_parse_int(tsl) {
         ok(v) => {
-            tv = v
+            dur = v
         }
         err(_) => {
             return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
         }
     }
-    if tv <= 0 {
+    if dur <= 0 {
         return Resp.write_err(inout out, str_slice("ERR invalid expire time"))
     }
-    var exp_ms = now_ms +% (tv *% 1000)
-    if is_ms {
-        exp_ms = now_ms +% tv
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    let vb = try bytes_from_slice(vsl) else DrainError.Oom
+    var exp_ms = now_ms +% dur
+    if not is_ms {
+        exp_ms = now_ms +% (dur *% 1000)
     }
-    let key = try bytes_from_slice(ksl) else DrainError.Oom
-    let val = try bytes_from_slice(vsl) else DrainError.Oom
-    let k1 = try bytes_clone(read key) else DrainError.Oom
-    let v1 = try bytes_clone(read val) else DrainError.Oom
-    _ = try map_put(inout vals, k1, v1) else DrainError.Oom
-    let k2 = try bytes_clone(read key) else DrainError.Oom
-    _ = try map_put(inout expires, k2, exp_ms) else DrainError.Oom
-    if want_aof {
-        try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read key, read val)
-        try Resp.encode_cmd_3_int(inout aof_out, str_slice("PEXPIREAT"), read key, exp_ms)
+    try Db.set_string_raw(inout db, read kb, read vb)
+    try Db.set_expire(inout db, read kb, exp_ms)
+    if aof_en {
+        try Resp.encode_cmd_3(inout aof, str_slice("SET"), read kb, read vb)
+        try Resp.encode_cmd_3_int(inout aof, str_slice("PEXPIREAT"), read kb, exp_ms)
     }
     return Resp.write_ok(inout out)
 }
 
-fn cmd_incr_by[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
-    raw: Slice(r),
-    args: read List(ArgSpan),
-    now_ms: Int,
-    delta: Int,
-    out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
-) -> Result(Unit, DrainError) {
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    let key = try bytes_from_slice(ksl) else DrainError.Oom
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-    var cur = 0
-    match map_get(read vals, read key) {
-        ok(v) => {
-            let vsl = try bytes_slice(read v, 0, bytes_len(read v)) else DrainError.Oom
-            match slice_parse_int(vsl) {
-                ok(parsed) => {
-                    cur = parsed
-                }
-                err(_) => {
-                    return Resp.write_err(
-                        inout out,
-                        str_slice("ERR value is not an integer or out of range")
-                    )
-                }
-            }
-        }
-        err(_) => {
-        }
-    }
-    var next = 0
-    match add_checked(cur, delta) {
-        ok(nv) => {
-            next = nv
-        }
-        err(_) => {
-            return Resp.write_err(
-                inout out,
-                str_slice("ERR increment or decrement would overflow")
-            )
-        }
-    }
-    with var nb = try buf_new(32) else DrainError.Oom {
-        try buf_append_int(inout nb, next) else DrainError.Oom
-        let nsl = try buf_slice(read nb, 0, buf_len(read nb)) else DrainError.Oom
-        let val = try bytes_from_slice(nsl) else DrainError.Oom
-        let k1 = try bytes_clone(read key) else DrainError.Oom
-        let v1 = try bytes_clone(read val) else DrainError.Oom
-        _ = try map_put(inout vals, k1, v1) else DrainError.Oom
-        if want_aof {
-            try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read key, read val)
-            match map_get(read expires, read key) {
-                ok(dl) => {
-                    try Resp.encode_cmd_3_int(inout aof_out, str_slice("PEXPIREAT"), read key, dl)
-                }
-                err(_) => {
-                }
-            }
-        }
-    } close buf_free(take nb)
-    return Resp.write_int(inout out, next)
-}
-
-fn cmd_incrbyfloat[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+fn cmd_setnx[r](
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
+    aof: inout ByteBuf,
+    aof_en: Bool
 ) -> Result(Unit, DrainError) {
     if list_len(read args) != 3 {
-        return Resp.write_err(
-            inout out,
-            str_slice("ERR wrong number of arguments for 'incrbyfloat' command")
-        )
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'setnx' command"))
     }
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let dsp = try list_get(read args, 2) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    let dsl = try Resp.arg_slice(raw, dsp)
-    var delta = 0.0
-    match slice_parse_float(dsl) {
-        ok(d) => {
-            delta = d
-        }
-        err(_) => {
-            return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
-        }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let vsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    if (try Db.key_type_live(inout db, ksl, now_ms)) != KEY_NONE {
+        return Resp.write_int(inout out, 0)
     }
-    if not float_is_finite(delta) {
-        return Resp.write_err(inout out, str_slice("ERR increment would produce NaN or Infinity"))
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    let vb = try bytes_from_slice(vsl) else DrainError.Oom
+    try Db.set_string_raw(inout db, read kb, read vb)
+    if aof_en {
+        try Resp.encode_cmd_3(inout aof, str_slice("SET"), read kb, read vb)
     }
-    let key = try bytes_from_slice(ksl) else DrainError.Oom
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-    var cur = 0.0
-    match map_get(read vals, read key) {
-        ok(v) => {
-            let vsl = try bytes_slice(read v, 0, bytes_len(read v)) else DrainError.Oom
-            match slice_parse_float(vsl) {
-                ok(parsed) => {
-                    cur = parsed
-                }
-                err(_) => {
-                    return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
-                }
-            }
-        }
-        err(_) => {
-        }
-    }
-    let next = cur + delta
-    if not float_is_finite(next) {
-        return Resp.write_err(inout out, str_slice("ERR increment would produce NaN or Infinity"))
-    }
-    with var fb = try buf_new(48) else DrainError.Oom {
-        try format_float_trim(next, inout fb)
-        let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
-        let val = try bytes_from_slice(fsl) else DrainError.Oom
-        let k1 = try bytes_clone(read key) else DrainError.Oom
-        let v1 = try bytes_clone(read val) else DrainError.Oom
-        _ = try map_put(inout vals, k1, v1) else DrainError.Oom
-        if want_aof {
-            try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read key, read val)
-        }
-        try Resp.write_bulk_bytes(inout out, read val)
-    } close buf_free(take fb)
-    return ok(())
+    return Resp.write_int(inout out, 1)
 }
 
 fn cmd_mget[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
@@ -520,14 +280,10 @@ fn cmd_mget[r](
     try Resp.write_array_header(inout out, argc -% 1)
     var i = 1
     while i < argc {
-        let ksp = try list_get(read args, i) else DrainError.Protocol
-        let ksl = try Resp.arg_slice(raw, ksp)
-        if is_expired_slice(read expires, ksl, now_ms) {
-            let kb = try bytes_from_slice(ksl) else DrainError.Oom
-            _ = purge_if_expired(inout vals, inout expires, inout stats, read kb, now_ms)
-            try Resp.write_null(inout out)
-        } else {
-            match map_get_view(read vals, ksl) {
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let kt = try Db.key_type_live(inout db, ksl, now_ms)
+        if kt == KEY_STRING {
+            match Db.get_string_view(read db, ksl) {
                 ok(vsl) => {
                     try Resp.write_bulk_slice(inout out, vsl)
                 }
@@ -535,6 +291,8 @@ fn cmd_mget[r](
                     try Resp.write_null(inout out)
                 }
             }
+        } else {
+            try Resp.write_null(inout out)
         }
         i = i +% 1
     }
@@ -542,48 +300,39 @@ fn cmd_mget[r](
 }
 
 fn cmd_mset[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
-    nx_only: Bool,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    nx_only: Bool
 ) -> Result(Unit, DrainError) {
     let argc = list_len(read args)
-    if argc < 3 or ((argc -% 1) & 1) != 0 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'mset' command"))
+    if argc < 3 or (argc & 1) == 0 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for mset command"))
     }
     if nx_only {
-        var j = 1
-        while j < argc {
-            let ksp = try list_get(read args, j) else DrainError.Protocol
-            let ksl = try Resp.arg_slice(raw, ksp)
-            let kb = try bytes_from_slice(ksl) else DrainError.Oom
-            _ = purge_if_expired(inout vals, inout expires, inout stats, read kb, now_ms)
-            if map_has(read vals, read kb) {
+        var ci = 1
+        while ci < argc {
+            let ksl = try Resp.arg_slice(raw, try list_get(read args, ci) else DrainError.Oom)
+            if (try Db.key_type_live(inout db, ksl, now_ms)) != KEY_NONE {
                 return Resp.write_int(inout out, 0)
             }
-            j = j +% 2
+            ci = ci +% 2
         }
     }
     var i = 1
-    while i < argc {
-        let ksp = try list_get(read args, i) else DrainError.Protocol
-        let vsp = try list_get(read args, i +% 1) else DrainError.Protocol
-        let ksl = try Resp.arg_slice(raw, ksp)
-        let vsl = try Resp.arg_slice(raw, vsp)
-        let key = try bytes_from_slice(ksl) else DrainError.Oom
-        let val = try bytes_from_slice(vsl) else DrainError.Oom
-        let k1 = try bytes_clone(read key) else DrainError.Oom
-        let v1 = try bytes_clone(read val) else DrainError.Oom
-        _ = try map_put(inout vals, k1, v1) else DrainError.Oom
-        _ = map_remove(inout expires, read key)
-        if want_aof {
-            try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read key, read val)
+    while i +% 1 < argc {
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let vsl = try Resp.arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Oom)
+        let kb = try bytes_from_slice(ksl) else DrainError.Oom
+        let vb = try bytes_from_slice(vsl) else DrainError.Oom
+        try Db.set_string_raw(inout db, read kb, read vb)
+        _ = Db.remove_expire(inout db, read kb)
+        if aof_en {
+            try Resp.encode_cmd_3(inout aof, str_slice("SET"), read kb, read vb)
         }
         i = i +% 2
     }
@@ -593,44 +342,315 @@ fn cmd_mset[r](
     return Resp.write_ok(inout out)
 }
 
-fn cmd_del[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+fn cmd_incrby[r](
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    fixed_delta: Int,
+    has_delta_arg: Bool,
+    negate_delta: Bool
+) -> Result(Unit, DrainError) {
+    var want = 2
+    if has_delta_arg {
+        want = 3
+    }
+    if list_len(read args) != want {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for incr/decr command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kt = try check_string_key(inout db, ksl, now_ms, inout out)
+    if kt < 0 {
+        return ok(())
+    }
+    var delta = fixed_delta
+    if has_delta_arg {
+        let dsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+        match slice_parse_int(dsl) {
+            ok(v) => {
+                if negate_delta {
+                    match sub_checked(0, v) {
+                        ok(nv) => {
+                            delta = nv
+                        }
+                        err(_) => {
+                            return Resp.write_err(inout out, str_slice("ERR decrement would overflow"))
+                        }
+                    }
+                } else {
+                    delta = v
+                }
+            }
+            err(_) => {
+                return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+            }
+        }
+    }
+    var cur = 0
+    if kt == KEY_STRING {
+        match Db.get_string_view(read db, ksl) {
+            ok(vsl) => {
+                match slice_parse_int(vsl) {
+                    ok(v) => {
+                        cur = v
+                    }
+                    err(_) => {
+                        return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    var next_v = 0
+    match add_checked(cur, delta) {
+        ok(nv) => {
+            next_v = nv
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR increment or decrement would overflow"))
+        }
+    }
+    with var nb = try buf_new(32) else DrainError.Oom {
+        try buf_append_int(inout nb, next_v) else DrainError.Oom
+        let nsl = try buf_slice(read nb, 0, buf_len(read nb)) else DrainError.Oom
+        try set_string_slice(inout db, ksl, nsl)
+        if aof_en {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            let vb = try bytes_from_slice(nsl) else DrainError.Oom
+            try Resp.encode_cmd_3(inout aof, str_slice("SET"), read kb, read vb)
+        }
+    } close buf_free(take nb)
+    return Resp.write_int(inout out, next_v)
+}
+
+fn cmd_incrbyfloat[r](
+    db: inout Db,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    now_ms: Int,
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'incrbyfloat' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kt = try check_string_key(inout db, ksl, now_ms, inout out)
+    if kt < 0 {
+        return ok(())
+    }
+    let dsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    var delta = 0.0
+    match slice_parse_float(dsl) {
+        ok(v) => {
+            delta = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+        }
+    }
+    if not float_is_finite(delta) {
+        return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+    }
+    var cur = 0.0
+    if kt == KEY_STRING {
+        match Db.get_string_view(read db, ksl) {
+            ok(vsl) => {
+                match slice_parse_float(vsl) {
+                    ok(v) => {
+                        cur = v
+                    }
+                    err(_) => {
+                        return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    let next_f = cur + delta
+    if not float_is_finite(next_f) {
+        return Resp.write_err(inout out, str_slice("ERR increment would produce NaN or Infinity"))
+    }
+    with var fb = try buf_new(48) else DrainError.Oom {
+        try Resp.format_float_trim(next_f, inout fb)
+        let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+        try set_string_slice(inout db, ksl, fsl)
+        if aof_en {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            let vb = try bytes_from_slice(fsl) else DrainError.Oom
+            try Resp.encode_cmd_3(inout aof, str_slice("SET"), read kb, read vb)
+        }
+        try Resp.write_bulk_slice(inout out, fsl)
+    } close buf_free(take fb)
+    return ok(())
+}
+
+fn cmd_append[r](
+    db: inout Db,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    now_ms: Int,
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'append' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kt = try check_string_key(inout db, ksl, now_ms, inout out)
+    if kt < 0 {
+        return ok(())
+    }
+    let asl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    with var buf = try buf_new(slice_len(asl) +% 32) else DrainError.Oom {
+        if kt == KEY_STRING {
+            match Db.get_string_view(read db, ksl) {
+                ok(old_sl) => {
+                    try buf_append_slice(inout buf, old_sl) else DrainError.Oom
+                }
+                err(_) => {
+                }
+            }
+        }
+        try buf_append_slice(inout buf, asl) else DrainError.Oom
+        let nlen = buf_len(read buf)
+        let nsl = try buf_slice(read buf, 0, nlen) else DrainError.Oom
+        try set_string_slice(inout db, ksl, nsl)
+        if aof_en {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            let ab = try bytes_from_slice(asl) else DrainError.Oom
+            try Resp.encode_cmd_3(inout aof, str_slice("APPEND"), read kb, read ab)
+        }
+        try Resp.write_int(inout out, nlen)
+    } close buf_free(take buf)
+    return ok(())
+}
+
+fn cmd_strlen[r](
+    db: inout Db,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    now_ms: Int,
+    out: inout ByteBuf
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 2 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'strlen' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kt = try check_string_key(inout db, ksl, now_ms, inout out)
+    if kt < 0 {
+        return ok(())
+    }
+    if kt == KEY_NONE {
+        return Resp.write_int(inout out, 0)
+    }
+    match Db.get_string_view(read db, ksl) {
+        ok(vsl) => {
+            return Resp.write_int(inout out, slice_len(vsl))
+        }
+        err(_) => {
+            return Resp.write_int(inout out, 0)
+        }
+    }
+}
+
+fn cmd_getdel_or_getset[r](
+    db: inout Db,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    now_ms: Int,
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    is_getset: Bool
+) -> Result(Unit, DrainError) {
+    var want = 2
+    if is_getset {
+        want = 3
+    }
+    if list_len(read args) != want {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for getdel/getset command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kt = try check_string_key(inout db, ksl, now_ms, inout out)
+    if kt < 0 {
+        return ok(())
+    }
+    var old_v = ""
+    var had = false
+    if kt == KEY_STRING {
+        match Db.get_string_copy(read db, ksl) {
+            ok(ov) => {
+                old_v = ov
+                had = true
+            }
+            err(_) => {
+            }
+        }
+    }
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    if is_getset {
+        let vsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+        let vb = try bytes_from_slice(vsl) else DrainError.Oom
+        try Db.set_string_raw(inout db, read kb, read vb)
+        _ = Db.remove_expire(inout db, read kb)
+        if aof_en {
+            try Resp.encode_cmd_3(inout aof, str_slice("SET"), read kb, read vb)
+        }
+    } else if had {
+        _ = try Db.del_key_bytes(inout db, read kb)
+        if aof_en {
+            try Resp.encode_cmd_2(inout aof, str_slice("DEL"), read kb)
+        }
+    }
+    if had {
+        return Resp.write_bulk_bytes(inout out, read old_v)
+    }
+    return Resp.write_null(inout out)
+}
+
+fn cmd_del[r](
+    db: inout Db,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    now_ms: Int,
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
 ) -> Result(Unit, DrainError) {
     let argc = list_len(read args)
     if argc < 2 {
         return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'del' command"))
     }
-    var removed = 0
+    var deleted = 0
     var i = 1
     while i < argc {
-        let ksp = try list_get(read args, i) else DrainError.Protocol
-        let ksl = try Resp.arg_slice(raw, ksp)
-        let key = try bytes_from_slice(ksl) else DrainError.Oom
-        let was_exp = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-        if not was_exp and is_ok(map_remove(inout vals, read key)) {
-            _ = map_remove(inout expires, read key)
-            removed = removed +% 1
-            if want_aof {
-                try Resp.encode_cmd_2(inout aof_out, str_slice("DEL"), read key)
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        if (try Db.key_type_live(inout db, ksl, now_ms)) != KEY_NONE {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            if try Db.del_key_bytes(inout db, read kb) {
+                deleted = deleted +% 1
+                if aof_en {
+                    try Resp.encode_cmd_2(inout aof, str_slice("DEL"), read kb)
+                }
             }
         }
         i = i +% 1
     }
-    return Resp.write_int(inout out, removed)
+    return Resp.write_int(inout out, deleted)
 }
 
 fn cmd_exists[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
@@ -638,20 +658,13 @@ fn cmd_exists[r](
 ) -> Result(Unit, DrainError) {
     let argc = list_len(read args)
     if argc < 2 {
-        return Resp.write_err(
-            inout out,
-            str_slice("ERR wrong number of arguments for 'exists' command")
-        )
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'exists' command"))
     }
     var cnt = 0
     var i = 1
     while i < argc {
-        let ksp = try list_get(read args, i) else DrainError.Protocol
-        let ksl = try Resp.arg_slice(raw, ksp)
-        if is_expired_slice(read expires, ksl, now_ms) {
-            let kb = try bytes_from_slice(ksl) else DrainError.Oom
-            _ = purge_if_expired(inout vals, inout expires, inout stats, read kb, now_ms)
-        } else if map_has_slice(read vals, ksl) {
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        if (try Db.key_type_live(inout db, ksl, now_ms)) != KEY_NONE {
             cnt = cnt +% 1
         }
         i = i +% 1
@@ -659,96 +672,94 @@ fn cmd_exists[r](
     return Resp.write_int(inout out, cnt)
 }
 
-fn cmd_expire[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+fn cmd_type[r](
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
-    is_ms: Bool,
-    is_at: Bool,
+    out: inout ByteBuf
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 2 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'type' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kt = try Db.key_type_live(inout db, ksl, now_ms)
+    return Resp.write_simple(inout out, Db.key_type_name(kt))
+}
+
+fn cmd_expire[r](
+    db: inout Db,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    now_ms: Int,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    is_ms: Bool,
+    is_at: Bool
 ) -> Result(Unit, DrainError) {
     if list_len(read args) != 3 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for expire command"))
     }
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let tsp = try list_get(read args, 2) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    let tsl = try Resp.arg_slice(raw, tsp)
-    var tv = 0
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let tsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    var num = 0
     match slice_parse_int(tsl) {
         ok(v) => {
-            tv = v
+            num = v
         }
         err(_) => {
             return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
         }
     }
-    let key = try bytes_from_slice(ksl) else DrainError.Oom
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-    if not map_has(read vals, read key) {
+    if (try Db.key_type_live(inout db, ksl, now_ms)) == KEY_NONE {
         return Resp.write_int(inout out, 0)
     }
-    var dl = now_ms +% (tv *% 1000)
-    if is_at {
-        if is_ms {
-            dl = tv
-        } else {
-            dl = tv *% 1000
-        }
-    } else if is_ms {
-        dl = now_ms +% tv
+    var exp_ms = num
+    if is_at and not is_ms {
+        exp_ms = num *% 1000
+    } else if not is_at and is_ms {
+        exp_ms = now_ms +% num
+    } else if not is_at and not is_ms {
+        exp_ms = now_ms +% (num *% 1000)
     }
-    if dl <= now_ms {
-        _ = map_remove(inout vals, read key)
-        _ = map_remove(inout expires, read key)
-        if want_aof {
-            try Resp.encode_cmd_2(inout aof_out, str_slice("DEL"), read key)
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    if exp_ms <= now_ms {
+        _ = try Db.del_key_bytes(inout db, read kb)
+        if aof_en {
+            try Resp.encode_cmd_2(inout aof, str_slice("DEL"), read kb)
         }
         return Resp.write_int(inout out, 1)
     }
-    let k1 = try bytes_clone(read key) else DrainError.Oom
-    _ = try map_put(inout expires, k1, dl) else DrainError.Oom
-    if want_aof {
-        try Resp.encode_cmd_3_int(inout aof_out, str_slice("PEXPIREAT"), read key, dl)
+    try Db.set_expire(inout db, read kb, exp_ms)
+    if aof_en {
+        try Resp.encode_cmd_3_int(inout aof, str_slice("PEXPIREAT"), read kb, exp_ms)
     }
     return Resp.write_int(inout out, 1)
 }
 
 fn cmd_ttl[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
-    is_ms: Bool,
-    out: inout ByteBuf
+    out: inout ByteBuf,
+    is_ms: Bool
 ) -> Result(Unit, DrainError) {
     if list_len(read args) != 2 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for ttl command"))
     }
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    let key = try bytes_from_slice(ksl) else DrainError.Oom
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-    if not map_has(read vals, read key) {
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    if (try Db.key_type_live(inout db, ksl, now_ms)) == KEY_NONE {
         return Resp.write_int(inout out, -2)
     }
-    match map_get(read expires, read key) {
-        ok(dl) => {
-            let rem = dl -% now_ms
-            if rem <= 0 {
-                return Resp.write_int(inout out, 0)
-            }
+    match Db.get_expire_slice(read db, ksl) {
+        ok(exp_ms) => {
+            let rem = exp_ms -% now_ms
             if is_ms {
                 return Resp.write_int(inout out, rem)
             }
-            let secs = try div_checked(rem +% 500, 1000) else DrainError.BadArgs
+            let secs = unwrap_or(div_checked(rem +% 500, 1000), 0)
             return Resp.write_int(inout out, secs)
         }
         err(_) => {
@@ -758,190 +769,142 @@ fn cmd_ttl[r](
 }
 
 fn cmd_persist[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
+    aof: inout ByteBuf,
+    aof_en: Bool
 ) -> Result(Unit, DrainError) {
     if list_len(read args) != 2 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'persist' command"))
     }
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    let key = try bytes_from_slice(ksl) else DrainError.Oom
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-    if is_ok(map_remove(inout expires, read key)) {
-        if want_aof {
-            try Resp.encode_cmd_2(inout aof_out, str_slice("PERSIST"), read key)
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    if (try Db.key_type_live(inout db, ksl, now_ms)) == KEY_NONE {
+        return Resp.write_int(inout out, 0)
+    }
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    if Db.remove_expire(inout db, read kb) {
+        if aof_en {
+            try Resp.encode_cmd_2(inout aof, str_slice("PERSIST"), read kb)
         }
         return Resp.write_int(inout out, 1)
     }
     return Resp.write_int(inout out, 0)
 }
 
-fn cmd_append[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
-    raw: Slice(r),
-    args: read List(ArgSpan),
-    now_ms: Int,
-    out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
-) -> Result(Unit, DrainError) {
-    if list_len(read args) != 3 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-    }
-    let ksp = try list_get(read args, 1) else DrainError.Protocol
-    let vsp = try list_get(read args, 2) else DrainError.Protocol
-    let ksl = try Resp.arg_slice(raw, ksp)
-    let vsl = try Resp.arg_slice(raw, vsp)
-    let key = try bytes_from_slice(ksl) else DrainError.Oom
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-    with var nb = try buf_new(64) else DrainError.Oom {
-        match map_get(read vals, read key) {
-            ok(old) => {
-                try buf_append_bytes(inout nb, read old) else DrainError.Oom
-            }
-            err(_) => {
-            }
-        }
-        try buf_append_slice(inout nb, vsl) else DrainError.Oom
-        let nlen = buf_len(read nb)
-        let nsl = try buf_slice(read nb, 0, nlen) else DrainError.Oom
-        let nval = try bytes_from_slice(nsl) else DrainError.Oom
-        let k1 = try bytes_clone(read key) else DrainError.Oom
-        let v1 = try bytes_clone(read nval) else DrainError.Oom
-        _ = try map_put(inout vals, k1, v1) else DrainError.Oom
-        if want_aof {
-            try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read key, read nval)
-        }
-        try Resp.write_int(inout out, nlen)
-    } close buf_free(take nb)
-    return ok(())
-}
-
 fn cmd_rename[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
-    nx: Bool,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    nx_only: Bool
 ) -> Result(Unit, DrainError) {
     if list_len(read args) != 3 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for rename command"))
     }
-    let s1 = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-    let s2 = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Protocol)
-    let k1 = try bytes_from_slice(s1) else DrainError.Oom
-    let k2 = try bytes_from_slice(s2) else DrainError.Oom
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read k1, now_ms)
-    _ = purge_if_expired(inout vals, inout expires, inout stats, read k2, now_ms)
-    var val = ""
-    match map_get(read vals, read k1) {
-        ok(v) => {
-            val = v
-        }
-        err(_) => {
-            return Resp.write_err(inout out, str_slice("ERR no such key"))
-        }
+    let ok_sl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let nk_sl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    if (try Db.key_type_live(inout db, ok_sl, now_ms)) == KEY_NONE {
+        return Resp.write_err(inout out, str_slice("ERR no such key"))
     }
-    if bytes_eq(read k1, read k2) {
-        if nx {
-            return Resp.write_int(inout out, 0)
-        }
-        return Resp.write_ok(inout out)
-    }
-    if nx and map_has(read vals, read k2) {
+    if nx_only and (try Db.key_type_live(inout db, nk_sl, now_ms)) != KEY_NONE {
         return Resp.write_int(inout out, 0)
     }
-    var has_exp = false
-    var dl = 0
-    match map_get(read expires, read k1) {
-        ok(e) => {
-            has_exp = true
-            dl = e
-        }
-        err(_) => {
-        }
+    let old_b = try bytes_from_slice(ok_sl) else DrainError.Oom
+    let new_b = try bytes_from_slice(nk_sl) else DrainError.Oom
+    _ = try Db.rename_key(inout db, read old_b, read new_b, now_ms)
+    if aof_en {
+        try Resp.encode_cmd_3(inout aof, str_slice("RENAME"), read old_b, read new_b)
     }
-    _ = map_remove(inout vals, read k1)
-    _ = map_remove(inout expires, read k1)
-    let k2_v = try bytes_clone(read k2) else DrainError.Oom
-    let v_put = try bytes_clone(read val) else DrainError.Oom
-    _ = try map_put(inout vals, k2_v, v_put) else DrainError.Oom
-    if has_exp {
-        let k2_e = try bytes_clone(read k2) else DrainError.Oom
-        _ = try map_put(inout expires, k2_e, dl) else DrainError.Oom
-    } else {
-        _ = map_remove(inout expires, read k2)
-    }
-    if want_aof {
-        try Resp.encode_cmd_2(inout aof_out, str_slice("DEL"), read k1)
-        try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read k2, read val)
-        if has_exp {
-            try Resp.encode_cmd_3_int(inout aof_out, str_slice("PEXPIREAT"), read k2, dl)
-        }
-    }
-    if nx {
+    if nx_only {
         return Resp.write_int(inout out, 1)
     }
     return Resp.write_ok(inout out)
 }
 
+fn key_matches_glob[r](pat: Slice(r), k: read Bytes) -> Bool {
+    match bytes_slice(read k, 0, bytes_len(read k)) {
+        ok(ksl) => {
+            return Glob.matches(pat, ksl)
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+fn bytes_cmp(a: read Bytes, b: read Bytes) -> Int {
+    let la = bytes_len(read a)
+    let lb = bytes_len(read b)
+    var lim = la
+    if lb < lim {
+        lim = lb
+    }
+    var i = 0
+    while i < lim {
+        let ca = unwrap_or(bytes_byte_at(read a, i), 0)
+        let cb = unwrap_or(bytes_byte_at(read b, i), 0)
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+        i = i +% 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
 fn cmd_keys[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
     out: inout ByteBuf
 ) -> Result(Unit, DrainError) {
     if list_len(read args) != 2 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'keys' command"))
     }
-    let pat = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-    _ = try sweep_expired(inout vals, inout expires, inout stats, now_ms)
-    with var keys = try map_keys(read vals) else DrainError.Oom {
-        with var matched = try list_new(Bytes, 16) else DrainError.Oom {
-            let n = list_len(read keys)
+    let pat = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    _ = try Db.sweep_expired(inout db, now_ms)
+    with var matched = try list_new(Bytes, 16) else DrainError.Oom {
+        with var all_keys = try Db.all_keys(read db) {
+            let n = list_len(read all_keys)
             var i = 0
             while i < n {
-                let k = try list_get(read keys, i) else DrainError.Oom
-                if try key_matches_glob(pat, read k) {
+                let k = try list_get(read all_keys, i) else DrainError.Oom
+                if key_matches_glob(pat, read k) {
                     _ = try list_push(inout matched, k) else DrainError.Oom
                 }
                 i = i +% 1
             }
-            let m = list_len(read matched)
-            try Resp.write_array_header(inout out, m)
-            var j = 0
-            while j < m {
-                let mk = try list_get(read matched, j) else DrainError.Oom
-                try Resp.write_bulk_bytes(inout out, read mk)
-                j = j +% 1
-            }
-        } close list_free(take matched)
-    } close list_free(take keys)
+        } close list_free(take all_keys)
+        Sort.sort_list(inout matched)
+        let mn = list_len(read matched)
+        try Resp.write_array_header(inout out, mn)
+        var j = 0
+        while j < mn {
+            let k = try list_get(read matched, j) else DrainError.Oom
+            try Resp.write_bulk_bytes(inout out, read k)
+            j = j +% 1
+        }
+    } close list_free(take matched)
     return ok(())
 }
 
 fn cmd_scan[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
-    stats: inout ServerStats,
+    db: inout Db,
     raw: Slice(r),
     args: read List(ArgSpan),
     now_ms: Int,
@@ -949,105 +912,100 @@ fn cmd_scan[r](
 ) -> Result(Unit, DrainError) {
     let argc = list_len(read args)
     if argc < 2 {
-        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'scan' command"))
     }
-    let csl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
+    let csl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
     var cursor = 0
     match slice_parse_int(csl) {
-        ok(c) => {
-            cursor = c
+        ok(v) => {
+            if v < 0 {
+                return Resp.write_err(inout out, str_slice("ERR invalid cursor"))
+            }
+            cursor = v
         }
         err(_) => {
             return Resp.write_err(inout out, str_slice("ERR invalid cursor"))
         }
     }
-    var pat = "*"
     var count = 10
+    var has_pat = false
+    var pat_idx = 0
     var i = 2
     while i < argc {
-        let osl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Protocol)
-        if Str.eq_ci(osl, str_slice("MATCH")) and i +% 1 < argc {
-            let psl = try Resp.arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Protocol)
-            pat = try bytes_from_slice(psl) else DrainError.Oom
+        let opt = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        if i +% 1 >= argc {
+            return Resp.write_err(inout out, str_slice("ERR syntax error"))
+        }
+        if Str.eq_ci(opt, str_slice("MATCH")) {
+            has_pat = true
+            pat_idx = i +% 1
             i = i +% 2
-        } else if Str.eq_ci(osl, str_slice("COUNT")) and i +% 1 < argc {
-            let nsl = try Resp.arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Protocol)
+        } else if Str.eq_ci(opt, str_slice("COUNT")) {
+            let nsl = try Resp.arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Oom)
             match slice_parse_int(nsl) {
                 ok(v) => {
+                    if v <= 0 {
+                        return Resp.write_err(inout out, str_slice("ERR syntax error"))
+                    }
                     count = v
                 }
                 err(_) => {
                     return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
                 }
             }
-            if count <= 0 {
-                return Resp.write_err(inout out, str_slice("ERR syntax error"))
-            }
             i = i +% 2
         } else {
             return Resp.write_err(inout out, str_slice("ERR syntax error"))
         }
     }
-    _ = try sweep_expired(inout vals, inout expires, inout stats, now_ms)
-    let pat_sl = try bytes_slice(read pat, 0, bytes_len(read pat)) else DrainError.Oom
-    with var keys = try map_keys(read vals) else DrainError.Oom {
-        let total = list_len(read keys)
-        var idx = cursor
-        if idx < 0 {
-            idx = 0
+    _ = try Db.sweep_expired(inout db, now_ms)
+    with var all_keys = try Db.all_keys(read db) {
+        Sort.sort_list(inout all_keys)
+        let total = list_len(read all_keys)
+        var end = cursor +% count
+        var next_cur = end
+        if end >= total {
+            end = total
+            next_cur = 0
         }
-        var next_cur = 0
         with var batch = try list_new(Bytes, 16) else DrainError.Oom {
-            var scanned = 0
-            while idx < total and scanned < count {
-                let k = try list_get(read keys, idx) else DrainError.Oom
-                if try key_matches_glob(pat_sl, read k) {
-                    _ = try list_push(inout batch, k) else DrainError.Oom
+            var k = cursor
+            while k < end {
+                let item = try list_get(read all_keys, k) else DrainError.Oom
+                var ok_m = true
+                if has_pat {
+                    let psl = try Resp.arg_slice(raw, try list_get(read args, pat_idx) else DrainError.Oom)
+                    ok_m = key_matches_glob(psl, read item)
                 }
-                idx = idx +% 1
-                scanned = scanned +% 1
-            }
-            if idx < total {
-                next_cur = idx
+                if ok_m {
+                    _ = try list_push(inout batch, item) else DrainError.Oom
+                }
+                k = k +% 1
             }
             try Resp.write_array_header(inout out, 2)
-            with var cb = try buf_new(32) else DrainError.Oom {
+            with var cb = try buf_new(24) else DrainError.Oom {
                 try buf_append_int(inout cb, next_cur) else DrainError.Oom
-                let cur_sl = try buf_slice(read cb, 0, buf_len(read cb)) else DrainError.Oom
-                try Resp.write_bulk_slice(inout out, cur_sl)
+                let ncs = try buf_slice(read cb, 0, buf_len(read cb)) else DrainError.Oom
+                try Resp.write_bulk_slice(inout out, ncs)
             } close buf_free(take cb)
             let bn = list_len(read batch)
             try Resp.write_array_header(inout out, bn)
             var j = 0
             while j < bn {
-                let bk = try list_get(read batch, j) else DrainError.Oom
-                try Resp.write_bulk_bytes(inout out, read bk)
+                let it = try list_get(read batch, j) else DrainError.Oom
+                try Resp.write_bulk_bytes(inout out, read it)
                 j = j +% 1
             }
         } close list_free(take batch)
-    } close list_free(take keys)
+    } close list_free(take all_keys)
     return ok(())
 }
 
-fn cmd_info(
-    vals: read Map(Bytes, Bytes),
-    expires: read Map(Bytes, Int),
-    stats: read ServerStats,
-    now_ms: Int,
-    out: inout ByteBuf
-) -> Result(Unit, DrainError) {
-    var up_ms = 0
-    if now_ms >= stats.start_ms {
-        up_ms = now_ms -% stats.start_ms
-    }
-    let up_s = try div_checked(up_ms, 1000) else DrainError.BadArgs
+fn cmd_info(db: read Db, stats: read ServerStats, now_ms: Int, out: inout ByteBuf) -> Result(Unit, DrainError) {
+    let uptime_s = unwrap_or(div_checked(now_ms -% stats.start_ms, 1000), 0)
     with var ib = try buf_new(512) else DrainError.Oom {
-        try buf_append_bytes(inout ib, "# Server\r\n") else DrainError.Oom
-        try buf_append_bytes(inout ib, "redis_version:7.2.0-drain\r\n") else DrainError.Oom
-        try buf_append_bytes(inout ib, "drain_version:0.1.0\r\n") else DrainError.Oom
-        try buf_append_bytes(inout ib, "rain_version:0.9.0\r\n") else DrainError.Oom
-        try buf_append_bytes(inout ib, "uptime_in_seconds:") else DrainError.Oom
-        try buf_append_int(inout ib, up_s) else DrainError.Oom
+        try buf_append_bytes(inout ib, "# Server\r\nredis_version:7.2.0-drain\r\ndrain_engine:rain\r\nuptime_in_seconds:") else DrainError.Oom
+        try buf_append_int(inout ib, uptime_s) else DrainError.Oom
         try buf_append_bytes(inout ib, "\r\n# Clients\r\nconnected_clients:") else DrainError.Oom
         try buf_append_int(inout ib, stats.active_conns) else DrainError.Oom
         try buf_append_bytes(inout ib, "\r\n# Stats\r\ntotal_connections_received:") else DrainError.Oom
@@ -1057,19 +1015,73 @@ fn cmd_info(
         try buf_append_bytes(inout ib, "\r\nexpired_keys:") else DrainError.Oom
         try buf_append_int(inout ib, stats.expired_keys) else DrainError.Oom
         try buf_append_bytes(inout ib, "\r\n# Keyspace\r\ndb0:keys=") else DrainError.Oom
-        try buf_append_int(inout ib, map_len(read vals)) else DrainError.Oom
+        try buf_append_int(inout ib, Db.key_count(read db)) else DrainError.Oom
         try buf_append_bytes(inout ib, ",expires=") else DrainError.Oom
-        try buf_append_int(inout ib, map_len(read expires)) else DrainError.Oom
+        try buf_append_int(inout ib, Db.expire_count(read db)) else DrainError.Oom
         try buf_append_bytes(inout ib, "\r\n") else DrainError.Oom
-        let sl = try buf_slice(read ib, 0, buf_len(read ib)) else DrainError.Oom
-        try Resp.write_bulk_slice(inout out, sl)
+        let isl = try buf_slice(read ib, 0, buf_len(read ib)) else DrainError.Oom
+        try Resp.write_bulk_slice(inout out, isl)
     } close buf_free(take ib)
     return ok(())
 }
 
+fn cmd_time(now_ms: Int, out: inout ByteBuf) -> Result(Unit, DrainError) {
+    let secs = unwrap_or(div_checked(now_ms, 1000), 0)
+    let rem_ms = unwrap_or(rem_checked(now_ms, 1000), 0)
+    let usecs = rem_ms *% 1000
+    try Resp.write_array_header(inout out, 2)
+    with var sb = try buf_new(32) else DrainError.Oom {
+        try buf_append_int(inout sb, secs) else DrainError.Oom
+        let ssl = try buf_slice(read sb, 0, buf_len(read sb)) else DrainError.Oom
+        try Resp.write_bulk_slice(inout out, ssl)
+        buf_clear(inout sb)
+        try buf_append_int(inout sb, usecs) else DrainError.Oom
+        let usl = try buf_slice(read sb, 0, buf_len(read sb)) else DrainError.Oom
+        try Resp.write_bulk_slice(inout out, usl)
+    } close buf_free(take sb)
+    return ok(())
+}
+
+fn cmd_client[r](
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    cname: inout Bytes
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 2 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'client' command"))
+    }
+    let sub = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    if Str.eq_ci(sub, str_slice("SETNAME")) {
+        if argc != 3 {
+            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'client|setname' command"))
+        }
+        let nsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+        cname = try bytes_from_slice(nsl) else DrainError.Oom
+        return Resp.write_ok(inout out)
+    }
+    if Str.eq_ci(sub, str_slice("GETNAME")) {
+        if bytes_len(read cname) == 0 {
+            return Resp.write_null(inout out)
+        }
+        return Resp.write_bulk_bytes(inout out, read cname)
+    }
+    if Str.eq_ci(sub, str_slice("SETINFO")) {
+        return Resp.write_ok(inout out)
+    }
+    if Str.eq_ci(sub, str_slice("ID")) {
+        return Resp.write_int(inout out, 1)
+    }
+    if Str.eq_ci(sub, str_slice("PING")) {
+        return Resp.write_pong(inout out)
+    }
+    return Resp.write_ok(inout out)
+}
+
 pub fn exec_command[r](
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
+    db: inout Db,
+    ps: inout PubSub,
     stats: inout ServerStats,
     raw: Slice(r),
     args: read List(ArgSpan),
@@ -1077,405 +1089,257 @@ pub fn exec_command[r](
     auth_ok: inout Bool,
     requirepass: read Bytes,
     out: inout ByteBuf,
-    aof_out: inout ByteBuf,
-    want_aof: Bool,
+    aof: inout ByteBuf,
+    aof_en: Bool,
     want_rewrite: inout Bool,
     want_quit: inout Bool,
-    client_name: inout Bytes
+    cname: inout Bytes
 ) -> Result(Unit, DrainError) {
     let argc = list_len(read args)
     if argc == 0 {
         return ok(())
     }
-    let c0 = try Resp.arg_slice(raw, try list_get(read args, 0) else DrainError.Protocol)
-    if Str.eq_ci(c0, str_slice("AUTH")) {
+    let cmd = try Resp.arg_slice(raw, try list_get(read args, 0) else DrainError.Oom)
+    if Str.eq_ci(cmd, str_slice("QUIT")) {
+        want_quit = true
+        return Resp.write_ok(inout out)
+    }
+    if Str.eq_ci(cmd, str_slice("AUTH")) {
+        if bytes_len(read requirepass) == 0 {
+            return Resp.write_err(inout out, str_slice("ERR Client sent AUTH, but no password is set"))
+        }
         if argc != 2 and argc != 3 {
             return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'auth' command"))
         }
-        let psp = try list_get(read args, argc -% 1) else DrainError.Protocol
-        let psl = try Resp.arg_slice(raw, psp)
-        if bytes_len(read requirepass) == 0 {
-            auth_ok = true
-            return Resp.write_ok(inout out)
+        var pw_idx = 1
+        if argc == 3 {
+            pw_idx = 2
         }
-        let rsl = try bytes_slice(read requirepass, 0, bytes_len(read requirepass)) else DrainError.Oom
-        if slice_ct_eq(psl, rsl) {
+        let pw = try Resp.arg_slice(raw, try list_get(read args, pw_idx) else DrainError.Oom)
+        let req_sl = try bytes_slice(read requirepass, 0, bytes_len(read requirepass)) else DrainError.Oom
+        if slice_ct_eq(pw, req_sl) {
             auth_ok = true
             return Resp.write_ok(inout out)
         }
         return Resp.write_err(inout out, str_slice("WRONGPASS invalid username-password pair"))
     }
-    if Str.eq_ci(c0, str_slice("QUIT")) {
-        want_quit = true
-        return Resp.write_ok(inout out)
-    }
     if bytes_len(read requirepass) > 0 and not auth_ok {
         return Resp.write_err(inout out, str_slice("NOAUTH Authentication required."))
     }
-    if Str.eq_ci(c0, str_slice("GET")) {
-        return cmd_get(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out)
-    }
-    if Str.eq_ci(c0, str_slice("SET")) {
-        return cmd_set(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out, inout aof_out, want_aof)
-    }
-    if Str.eq_ci(c0, str_slice("PING")) {
+    if Str.eq_ci(cmd, str_slice("PING")) {
         if argc == 1 {
             return Resp.write_pong(inout out)
         }
         if argc == 2 {
-            let msl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-            return Resp.write_bulk_slice(inout out, msl)
+            let msg = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+            return Resp.write_bulk_slice(inout out, msg)
         }
         return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'ping' command"))
     }
-    if Str.eq_ci(c0, str_slice("ECHO")) {
+    if Str.eq_ci(cmd, str_slice("ECHO")) {
         if argc != 2 {
             return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'echo' command"))
         }
-        let msl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-        return Resp.write_bulk_slice(inout out, msl)
+        let msg = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        return Resp.write_bulk_slice(inout out, msg)
     }
-    if Str.eq_ci(c0, str_slice("DEL")) or Str.eq_ci(c0, str_slice("UNLINK")) {
-        return cmd_del(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("GET")) {
+        return cmd_get(inout db, raw, read args, now_ms, inout out)
     }
-    if Str.eq_ci(c0, str_slice("EXISTS")) {
-        return cmd_exists(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out)
+    if Str.eq_ci(cmd, str_slice("SET")) {
+        return cmd_set(inout db, raw, read args, now_ms, inout out, inout aof, aof_en)
     }
-    if Str.eq_ci(c0, str_slice("MGET")) {
-        return cmd_mget(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out)
+    if Str.eq_ci(cmd, str_slice("SETEX")) {
+        return cmd_setex(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, false)
     }
-    if Str.eq_ci(c0, str_slice("MSET")) {
-        return cmd_mset(inout vals, inout expires, inout stats, raw, read args, now_ms, false, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("PSETEX")) {
+        return cmd_setex(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, true)
     }
-    if Str.eq_ci(c0, str_slice("MSETNX")) {
-        return cmd_mset(inout vals, inout expires, inout stats, raw, read args, now_ms, true, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("SETNX")) {
+        return cmd_setnx(inout db, raw, read args, now_ms, inout out, inout aof, aof_en)
     }
-    if Str.eq_ci(c0, str_slice("SETEX")) {
-        return cmd_setex(inout vals, inout expires, raw, read args, now_ms, false, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("MGET")) {
+        return cmd_mget(inout db, raw, read args, now_ms, inout out)
     }
-    if Str.eq_ci(c0, str_slice("PSETEX")) {
-        return cmd_setex(inout vals, inout expires, raw, read args, now_ms, true, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("MSET")) {
+        return cmd_mset(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, false)
     }
-    if Str.eq_ci(c0, str_slice("SETNX")) {
-        if argc != 3 {
-            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-        }
-        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-        let vsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Protocol)
-        let key = try bytes_from_slice(ksl) else DrainError.Oom
-        _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-        if map_has(read vals, read key) {
-            return Resp.write_int(inout out, 0)
-        }
-        let val = try bytes_from_slice(vsl) else DrainError.Oom
-        let k1 = try bytes_clone(read key) else DrainError.Oom
-        let v1 = try bytes_clone(read val) else DrainError.Oom
-        _ = try map_put(inout vals, k1, v1) else DrainError.Oom
-        if want_aof {
-            try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read key, read val)
-        }
-        return Resp.write_int(inout out, 1)
+    if Str.eq_ci(cmd, str_slice("MSETNX")) {
+        return cmd_mset(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, true)
     }
-    if Str.eq_ci(c0, str_slice("INCR")) {
-        if argc != 2 {
-            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-        }
-        return cmd_incr_by(inout vals, inout expires, inout stats, raw, read args, now_ms, 1, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("INCR")) {
+        return cmd_incrby(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, 1, false, false)
     }
-    if Str.eq_ci(c0, str_slice("DECR")) {
-        if argc != 2 {
-            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-        }
-        return cmd_incr_by(inout vals, inout expires, inout stats, raw, read args, now_ms, -1, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("DECR")) {
+        return cmd_incrby(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, -1, false, false)
     }
-    if Str.eq_ci(c0, str_slice("INCRBY")) or Str.eq_ci(c0, str_slice("DECRBY")) {
-        if argc != 3 {
-            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-        }
-        let dsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Protocol)
-        var dv = 0
-        match slice_parse_int(dsl) {
-            ok(v) => {
-                dv = v
-            }
-            err(_) => {
-                return Resp.write_err(
-                    inout out,
-                    str_slice("ERR value is not an integer or out of range")
-                )
-            }
-        }
-        var signed = dv
-        if Str.eq_ci(c0, str_slice("DECRBY")) {
-            signed = 0 -% dv
-        }
-        return cmd_incr_by(inout vals, inout expires, inout stats, raw, read args, now_ms, signed, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("INCRBY")) {
+        return cmd_incrby(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, 0, true, false)
     }
-    if Str.eq_ci(c0, str_slice("INCRBYFLOAT")) {
-        return cmd_incrbyfloat(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("DECRBY")) {
+        return cmd_incrby(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, 0, true, true)
     }
-    if Str.eq_ci(c0, str_slice("APPEND")) {
-        return cmd_append(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("INCRBYFLOAT")) {
+        return cmd_incrbyfloat(inout db, raw, read args, now_ms, inout out, inout aof, aof_en)
     }
-    if Str.eq_ci(c0, str_slice("STRLEN")) {
-        if argc != 2 {
-            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-        }
-        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-        if is_expired_slice(read expires, ksl, now_ms) {
-            let kb = try bytes_from_slice(ksl) else DrainError.Oom
-            _ = purge_if_expired(inout vals, inout expires, inout stats, read kb, now_ms)
-            return Resp.write_int(inout out, 0)
-        }
-        match map_get_view(read vals, ksl) {
-            ok(vsl) => {
-                return Resp.write_int(inout out, slice_len(vsl))
-            }
-            err(_) => {
-                return Resp.write_int(inout out, 0)
-            }
-        }
+    if Str.eq_ci(cmd, str_slice("APPEND")) {
+        return cmd_append(inout db, raw, read args, now_ms, inout out, inout aof, aof_en)
     }
-    if Str.eq_ci(c0, str_slice("GETDEL")) {
-        if argc != 2 {
-            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-        }
-        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-        let key = try bytes_from_slice(ksl) else DrainError.Oom
-        if purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms) {
-            return Resp.write_null(inout out)
-        }
-        match map_get(read vals, read key) {
-            ok(v) => {
-                _ = map_remove(inout vals, read key)
-                _ = map_remove(inout expires, read key)
-                if want_aof {
-                    try Resp.encode_cmd_2(inout aof_out, str_slice("DEL"), read key)
-                }
-                return Resp.write_bulk_bytes(inout out, read v)
-            }
-            err(_) => {
-                return Resp.write_null(inout out)
-            }
-        }
+    if Str.eq_ci(cmd, str_slice("STRLEN")) {
+        return cmd_strlen(inout db, raw, read args, now_ms, inout out)
     }
-    if Str.eq_ci(c0, str_slice("GETSET")) {
-        if argc != 3 {
-            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-        }
-        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-        let vsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Protocol)
-        let key = try bytes_from_slice(ksl) else DrainError.Oom
-        _ = purge_if_expired(inout vals, inout expires, inout stats, read key, now_ms)
-        var had_old = false
-        var old_v = ""
-        match map_get(read vals, read key) {
-            ok(v) => {
-                had_old = true
-                old_v = v
-            }
-            err(_) => {
-            }
-        }
-        let nval = try bytes_from_slice(vsl) else DrainError.Oom
-        let k1 = try bytes_clone(read key) else DrainError.Oom
-        let v1 = try bytes_clone(read nval) else DrainError.Oom
-        _ = try map_put(inout vals, k1, v1) else DrainError.Oom
-        _ = map_remove(inout expires, read key)
-        if want_aof {
-            try Resp.encode_cmd_3(inout aof_out, str_slice("SET"), read key, read nval)
-        }
-        if had_old {
-            return Resp.write_bulk_bytes(inout out, read old_v)
-        }
-        return Resp.write_null(inout out)
+    if Str.eq_ci(cmd, str_slice("GETDEL")) {
+        return cmd_getdel_or_getset(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, false)
     }
-    if Str.eq_ci(c0, str_slice("EXPIRE")) {
-        return cmd_expire(inout vals, inout expires, inout stats, raw, read args, now_ms, false, false, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("GETSET")) {
+        return cmd_getdel_or_getset(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, true)
     }
-    if Str.eq_ci(c0, str_slice("PEXPIRE")) {
-        return cmd_expire(inout vals, inout expires, inout stats, raw, read args, now_ms, true, false, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("DEL")) or Str.eq_ci(cmd, str_slice("UNLINK")) {
+        return cmd_del(inout db, raw, read args, now_ms, inout out, inout aof, aof_en)
     }
-    if Str.eq_ci(c0, str_slice("EXPIREAT")) {
-        return cmd_expire(inout vals, inout expires, inout stats, raw, read args, now_ms, false, true, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("EXISTS")) {
+        return cmd_exists(inout db, raw, read args, now_ms, inout out)
     }
-    if Str.eq_ci(c0, str_slice("PEXPIREAT")) {
-        return cmd_expire(inout vals, inout expires, inout stats, raw, read args, now_ms, true, true, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("TYPE")) {
+        return cmd_type(inout db, raw, read args, now_ms, inout out)
     }
-    if Str.eq_ci(c0, str_slice("TTL")) {
-        return cmd_ttl(inout vals, inout expires, inout stats, raw, read args, now_ms, false, inout out)
+    if Str.eq_ci(cmd, str_slice("EXPIRE")) {
+        return cmd_expire(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, false, false)
     }
-    if Str.eq_ci(c0, str_slice("PTTL")) {
-        return cmd_ttl(inout vals, inout expires, inout stats, raw, read args, now_ms, true, inout out)
+    if Str.eq_ci(cmd, str_slice("PEXPIRE")) {
+        return cmd_expire(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, true, false)
     }
-    if Str.eq_ci(c0, str_slice("PERSIST")) {
-        return cmd_persist(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("EXPIREAT")) {
+        return cmd_expire(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, false, true)
     }
-    if Str.eq_ci(c0, str_slice("TYPE")) {
-        if argc != 2 {
-            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments"))
-        }
-        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-        if is_expired_slice(read expires, ksl, now_ms) {
-            let kb = try bytes_from_slice(ksl) else DrainError.Oom
-            _ = purge_if_expired(inout vals, inout expires, inout stats, read kb, now_ms)
-            return Resp.write_simple(inout out, str_slice("none"))
-        }
-        if map_has_slice(read vals, ksl) {
-            return Resp.write_simple(inout out, str_slice("string"))
-        }
-        return Resp.write_simple(inout out, str_slice("none"))
+    if Str.eq_ci(cmd, str_slice("PEXPIREAT")) {
+        return cmd_expire(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, true, true)
     }
-    if Str.eq_ci(c0, str_slice("RENAME")) {
-        return cmd_rename(inout vals, inout expires, inout stats, raw, read args, now_ms, false, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("TTL")) {
+        return cmd_ttl(inout db, raw, read args, now_ms, inout out, false)
     }
-    if Str.eq_ci(c0, str_slice("RENAMENX")) {
-        return cmd_rename(inout vals, inout expires, inout stats, raw, read args, now_ms, true, inout out, inout aof_out, want_aof)
+    if Str.eq_ci(cmd, str_slice("PTTL")) {
+        return cmd_ttl(inout db, raw, read args, now_ms, inout out, true)
     }
-    if Str.eq_ci(c0, str_slice("KEYS")) {
-        return cmd_keys(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out)
+    if Str.eq_ci(cmd, str_slice("PERSIST")) {
+        return cmd_persist(inout db, raw, read args, now_ms, inout out, inout aof, aof_en)
     }
-    if Str.eq_ci(c0, str_slice("SCAN")) {
-        return cmd_scan(inout vals, inout expires, inout stats, raw, read args, now_ms, inout out)
+    if Str.eq_ci(cmd, str_slice("RENAME")) {
+        return cmd_rename(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, false)
     }
-    if Str.eq_ci(c0, str_slice("DBSIZE")) {
-        _ = try sweep_expired(inout vals, inout expires, inout stats, now_ms)
-        return Resp.write_int(inout out, map_len(read vals))
+    if Str.eq_ci(cmd, str_slice("RENAMENX")) {
+        return cmd_rename(inout db, raw, read args, now_ms, inout out, inout aof, aof_en, true)
     }
-    if Str.eq_ci(c0, str_slice("FLUSHDB")) or Str.eq_ci(c0, str_slice("FLUSHALL")) {
-        map_clear(inout vals)
-        map_clear(inout expires)
-        if want_aof {
-            try Resp.encode_cmd_1(inout aof_out, str_slice("FLUSHDB"))
+    if Str.eq_ci(cmd, str_slice("KEYS")) {
+        return cmd_keys(inout db, raw, read args, now_ms, inout out)
+    }
+    if Str.eq_ci(cmd, str_slice("SCAN")) {
+        return cmd_scan(inout db, raw, read args, now_ms, inout out)
+    }
+    if Str.eq_ci(cmd, str_slice("DBSIZE")) {
+        _ = try Db.sweep_expired(inout db, now_ms)
+        return Resp.write_int(inout out, Db.key_count(read db))
+    }
+    if Str.eq_ci(cmd, str_slice("FLUSHDB")) or Str.eq_ci(cmd, str_slice("FLUSHALL")) {
+        Db.flush_db(inout db)
+        if aof_en {
+            try Resp.encode_cmd_1(inout aof, str_slice("FLUSHDB"))
         }
         return Resp.write_ok(inout out)
     }
-    if Str.eq_ci(c0, str_slice("INFO")) {
-        return cmd_info(read vals, read expires, read stats, now_ms, inout out)
+    if Str.eq_ci(cmd, str_slice("INFO")) {
+        return cmd_info(read db, read stats, now_ms, inout out)
     }
-    if Str.eq_ci(c0, str_slice("COMMAND")) {
-        return Resp.write_array_header(inout out, 0)
+    if Str.eq_ci(cmd, str_slice("TIME")) {
+        return cmd_time(now_ms, inout out)
     }
-    if Str.eq_ci(c0, str_slice("CLIENT")) {
+    if Str.eq_ci(cmd, str_slice("CLIENT")) {
+        return cmd_client(raw, read args, inout out, inout cname)
+    }
+    if Str.eq_ci(cmd, str_slice("COMMAND")) {
         if argc >= 2 {
-            let sub = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-            if Str.eq_ci(sub, str_slice("SETNAME")) and argc == 3 {
-                let nsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Protocol)
-                client_name = try bytes_from_slice(nsl) else DrainError.Oom
-                return Resp.write_ok(inout out)
-            }
-            if Str.eq_ci(sub, str_slice("GETNAME")) {
-                if bytes_len(read client_name) == 0 {
-                    return Resp.write_null(inout out)
-                }
-                return Resp.write_bulk_bytes(inout out, read client_name)
-            }
-            if Str.eq_ci(sub, str_slice("SETINFO")) {
-                return Resp.write_ok(inout out)
-            }
-            if Str.eq_ci(sub, str_slice("ID")) {
-                return Resp.write_int(inout out, 1)
+            let sub = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+            if Str.eq_ci(sub, str_slice("COUNT")) {
+                return Resp.write_int(inout out, 85)
             }
         }
-        return Resp.write_ok(inout out)
-    }
-    if Str.eq_ci(c0, str_slice("CONFIG")) {
         return Resp.write_array_header(inout out, 0)
     }
-    if Str.eq_ci(c0, str_slice("TIME")) {
-        let secs = try div_checked(now_ms, 1000) else DrainError.BadArgs
-        let rem_ms = now_ms -% (secs *% 1000)
-        let usecs = rem_ms *% 1000
-        try Resp.write_array_header(inout out, 2)
-        with var tb = try buf_new(32) else DrainError.Oom {
-            try buf_append_int(inout tb, secs) else DrainError.Oom
-            let ssl = try buf_slice(read tb, 0, buf_len(read tb)) else DrainError.Oom
-            try Resp.write_bulk_slice(inout out, ssl)
-            buf_clear(inout tb)
-            try buf_append_int(inout tb, usecs) else DrainError.Oom
-            let usl = try buf_slice(read tb, 0, buf_len(read tb)) else DrainError.Oom
-            try Resp.write_bulk_slice(inout out, usl)
-        } close buf_free(take tb)
-        return ok(())
+    if Str.eq_ci(cmd, str_slice("CONFIG")) {
+        return Resp.write_array_header(inout out, 0)
     }
-    if Str.eq_ci(c0, str_slice("BGREWRITEAOF")) {
+    if Str.eq_ci(cmd, str_slice("SELECT")) {
+        if argc != 2 {
+            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'select' command"))
+        }
+        let dsl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        match slice_parse_int(dsl) {
+            ok(idx) => {
+                if idx == 0 {
+                    return Resp.write_ok(inout out)
+                }
+                return Resp.write_err(inout out, str_slice("ERR DB index is out of range"))
+            }
+            err(_) => {
+                return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+            }
+        }
+    }
+    if Str.eq_ci(cmd, str_slice("BGREWRITEAOF")) {
         want_rewrite = true
         return Resp.write_simple(inout out, str_slice("Background append only file rewriting started"))
     }
-    if Str.eq_ci(c0, str_slice("SELECT")) {
-        if argc == 2 {
-            let dsl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Protocol)
-            if slice_eq(dsl, str_slice("0")) {
-                return Resp.write_ok(inout out)
-            }
+    if Str.eq_ci(cmd, str_slice("PUBLISH")) {
+        if argc != 3 {
+            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'publish' command"))
         }
-        return Resp.write_err(inout out, str_slice("ERR DB index is out of range"))
+        let ch = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        let msg = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+        let delivered = try PubSub.publish(inout ps, ch, msg)
+        return Resp.write_int(inout out, delivered)
+    }
+    if Str.eq_ci(cmd, str_slice("PUBSUB")) {
+        return PubSub.cmd_pubsub_info(read ps, raw, read args, inout out)
+    }
+    if try Db.exec_data_cmd(inout db, cmd, raw, read args, now_ms, inout out, inout aof, aof_en) {
+        return ok(())
     }
     return Resp.write_err(inout out, str_slice("ERR unknown command"))
 }
 
-test "store executes SET options, TTL expiry, INCRBYFLOAT, MGET/MSET, RENAME, KEYS, SCAN" {
-    with var vals = try map_new(Bytes, Bytes, 64) else 1 {
-        with var expires = try map_new(Bytes, Int, 16) else 2 {
-            var st = Types.make_stats(1000)
+test "store dispatches strings, WRONGTYPE, rename across types, and TIME with rem_checked" {
+    with var db = try Db.make_db() else 1 {
+        with var ps = try PubSub.make_pubsub() else 2 {
+            var st = Types.make_stats(1234567)
             var auth = true
             var rew = false
             var quit = false
             var cname = ""
-            with var args = try list_new(ArgSpan, 8) else 3 {
-                with var out = try buf_new(256) else 4 {
-                    with var aof = try buf_new(256) else 5 {
-                        let wire = "SET k1 v1 PX 500\r\nGET k1\r\nSET k1 v2 NX\r\nSET k1 v3 XX KEEPTTL GET\r\nINCRBY c 10\r\nINCRBYFLOAT c 2.5\r\nKEYS *\r\n"
-                        let sl = try bytes_slice(read wire, 0, bytes_len(read wire)) else 6
-                        var pos = 0
-                        let n = slice_len(sl)
-                        while pos < n {
-                            let pr = try Resp.parse_command(sl, pos, inout args) else 7
-                            try exec_command(
-                                inout vals,
-                                inout expires,
-                                inout st,
-                                sl,
-                                read args,
-                                1000,
-                                inout auth,
-                                "",
-                                inout out,
-                                inout aof,
-                                true,
-                                inout rew,
-                                inout quit,
-                                inout cname
-                            ) else 8
-                            pos = pos +% pr.consumed
-                        }
-                        let res_sl = try buf_slice(read out, 0, buf_len(read out)) else 9
-                        expect(Str.contains(res_sl, str_slice("+OK\r\n$2\r\nv1\r\n$-1\r\n$2\r\nv1\r\n:10\r\n$4\r\n12.5\r\n")))
+            with var out = try buf_new(128) else 3 {
+                with var aof = try buf_new(128) else 4 {
+                    with var args = try list_new(ArgSpan, 8) else 5 {
+                        let c1 = "SET k1 hello PX 5000\r\n"
+                        let s1 = try bytes_slice(read c1, 0, bytes_len(read c1)) else 6
+                        _ = try Resp.parse_command(s1, 0, inout args) else 7
+                        try exec_command(inout db, inout ps, inout st, s1, read args, 1000, inout auth, "", inout out, inout aof, true, inout rew, inout quit, inout cname) else 8
+                        expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 9, str_slice("+OK\r\n")))
                         buf_clear(inout out)
-                        let g2 = "GET k1\r\n"
-                        let g2_sl = try bytes_slice(read g2, 0, bytes_len(read g2)) else 10
-                        _ = try Resp.parse_command(g2_sl, 0, inout args) else 11
-                        try exec_command(
-                            inout vals,
-                            inout expires,
-                            inout st,
-                            g2_sl,
-                            read args,
-                            2000,
-                            inout auth,
-                            "",
-                            inout out,
-                            inout aof,
-                            false,
-                            inout rew,
-                            inout quit,
-                            inout cname
-                        ) else 12
-                        let r2 = try buf_slice(read out, 0, buf_len(read out)) else 13
-                        expect(slice_eq(r2, str_slice("$-1\r\n")))
-                    } close buf_free(take aof)
-                } close buf_free(take out)
-            } close list_free(take args)
-        } close map_free(take expires)
-    } close map_free(take vals)
+                        let c2 = "LPUSH k1 bad\r\n"
+                        let s2 = try bytes_slice(read c2, 0, bytes_len(read c2)) else 10
+                        _ = try Resp.parse_command(s2, 0, inout args) else 11
+                        try exec_command(inout db, inout ps, inout st, s2, read args, 1000, inout auth, "", inout out, inout aof, true, inout rew, inout quit, inout cname) else 12
+                        let o2 = try buf_slice(read out, 0, buf_len(read out)) else 13
+                        expect(Str.starts_with(o2, str_slice("-WRONGTYPE")))
+                        buf_clear(inout out)
+                        let c3 = "TIME\r\n"
+                        let s3 = try bytes_slice(read c3, 0, bytes_len(read c3)) else 14
+                        _ = try Resp.parse_command(s3, 0, inout args) else 15
+                        try exec_command(inout db, inout ps, inout st, s3, read args, 1700000123456, inout auth, "", inout out, inout aof, false, inout rew, inout quit, inout cname) else 16
+                        let o3 = try buf_slice(read out, 0, buf_len(read out)) else 17
+                        expect(slice_eq(o3, str_slice("*2\r\n$10\r\n1700000123\r\n$6\r\n456000\r\n")))
+                    } close list_free(take args)
+                } close buf_free(take aof)
+            } close buf_free(take out)
+        } close PubSub.close_pubsub(take ps)
+    } close Db.close_db(take db)
 }

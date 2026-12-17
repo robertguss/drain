@@ -1,0 +1,760 @@
+module RList
+
+import std.Str
+import Types
+import Resp
+
+pub linear struct ListStore {
+    heads: Map(Bytes, ChainHead),
+    nodes: List(ListNode),
+    free: List(Int)
+}
+
+pub fn make() -> Result(ListStore, DrainError) {
+    let a = try map_new(Bytes, ChainHead, 16) else DrainError.Oom
+    match list_new(ListNode, 32) {
+        ok(b) => {
+            match list_new(Int, 16) {
+                ok(c) => {
+                    return ok(ListStore { heads: a, nodes: b, free: c })
+                }
+                err(_) => {
+                    map_free(take a)
+                    list_free(take b)
+                    return err(DrainError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            map_free(take a)
+            return err(DrainError.Oom)
+        }
+    }
+}
+
+pub fn free_store(l: take ListStore) -> Unit {
+    let ListStore { heads: a, nodes: b, free: c } = l
+    map_free(take a)
+    list_free(take b)
+    list_free(take c)
+}
+
+pub fn clear(l: inout ListStore) -> Unit {
+    map_clear(inout l.heads)
+    list_clear(inout l.nodes)
+    list_clear(inout l.free)
+}
+
+pub fn has_key[r](l: read ListStore, ksl: Slice(r)) -> Bool {
+    return map_has_slice(read l.heads, ksl)
+}
+
+pub fn del_key(l: inout ListStore, key: read Bytes) -> Result(Unit, DrainError) {
+    match map_remove(inout l.heads, read key) {
+        ok(ch) => {
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read l.nodes, idx) else DrainError.Oom
+                let nxt = nd.next
+                try list_set(inout l.nodes, idx, ListNode { val: "", prev: -1, next: -1 }) else DrainError.Oom
+                _ = try list_push(inout l.free, idx) else DrainError.Oom
+                idx = nxt
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+pub fn rename_key(l: inout ListStore, old_k: read Bytes, new_k: read Bytes) -> Result(Unit, DrainError) {
+    match map_remove(inout l.heads, read old_k) {
+        ok(ch) => {
+            _ = try map_put(inout l.heads, read new_k, ch) else DrainError.Oom
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+pub fn snapshot_key(l: read ListStore, k: read Bytes, out: inout ByteBuf) -> Result(Unit, DrainError) {
+    match map_get(read l.heads, read k) {
+        ok(ch) => {
+            if ch.count > 0 {
+                try Resp.write_array_header(inout out, 2 +% ch.count)
+                try Resp.write_bulk_slice(inout out, str_slice("RPUSH"))
+                try Resp.write_bulk_bytes(inout out, read k)
+                var idx = ch.head
+                while idx >= 0 {
+                    let nd = try list_get(read l.nodes, idx) else DrainError.Oom
+                    try Resp.write_bulk_bytes(inout out, read nd.val)
+                    idx = nd.next
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+fn alloc_node(l: inout ListStore, nd: take ListNode) -> Result(Int, DrainError) {
+    if list_len(read l.free) > 0 {
+        let idx = try list_pop(inout l.free) else DrainError.Oom
+        try list_set(inout l.nodes, idx, nd) else DrainError.Oom
+        return ok(idx)
+    }
+    return map_err(list_push(inout l.nodes, nd), |_| => DrainError.Oom)
+}
+
+fn free_slot(l: inout ListStore, idx: Int) -> Result(Unit, DrainError) {
+    try list_set(inout l.nodes, idx, ListNode { val: "", prev: -1, next: -1 }) else DrainError.Oom
+    _ = try list_push(inout l.free, idx) else DrainError.Oom
+    return ok(())
+}
+
+fn push_one[r1, r2](
+    l: inout ListStore,
+    ksl: Slice(r1),
+    vsl: Slice(r2),
+    to_left: Bool
+) -> Result(Int, DrainError) {
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    let vb = try bytes_from_slice(vsl) else DrainError.Oom
+    var ch = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get(read l.heads, read kb) {
+        ok(existing) => {
+            ch = existing
+        }
+        err(_) => {
+        }
+    }
+    if to_left {
+        let idx = try alloc_node(inout l, ListNode { val: vb, prev: -1, next: ch.head })
+        if ch.head >= 0 {
+            let hnd = try list_get(read l.nodes, ch.head) else DrainError.Oom
+            try list_set(
+                inout l.nodes,
+                ch.head,
+                ListNode { val: hnd.val, prev: idx, next: hnd.next }
+            ) else DrainError.Oom
+        } else {
+            ch.tail = idx
+        }
+        ch.head = idx
+    } else {
+        let idx = try alloc_node(inout l, ListNode { val: vb, prev: ch.tail, next: -1 })
+        if ch.tail >= 0 {
+            let tnd = try list_get(read l.nodes, ch.tail) else DrainError.Oom
+            try list_set(
+                inout l.nodes,
+                ch.tail,
+                ListNode { val: tnd.val, prev: tnd.prev, next: idx }
+            ) else DrainError.Oom
+        } else {
+            ch.head = idx
+        }
+        ch.tail = idx
+    }
+    ch.count = ch.count +% 1
+    _ = try map_put(inout l.heads, read kb, ch) else DrainError.Oom
+    return ok(ch.count)
+}
+
+pub fn pop_one_bytes(
+    l: inout ListStore,
+    key: read Bytes,
+    from_left: Bool
+) -> Result(Bytes, DrainError) {
+    var ch = try map_get(read l.heads, read key) else DrainError.Incomplete
+    if ch.count <= 0 {
+        return err(DrainError.Incomplete)
+    }
+    var pop_idx = ch.tail
+    if from_left {
+        pop_idx = ch.head
+    }
+    let nd = try list_get(read l.nodes, pop_idx) else DrainError.Oom
+    let out_val = try bytes_clone(read nd.val) else DrainError.Oom
+    if from_left {
+        ch.head = nd.next
+        if ch.head >= 0 {
+            let nnd = try list_get(read l.nodes, ch.head) else DrainError.Oom
+            try list_set(
+                inout l.nodes,
+                ch.head,
+                ListNode { val: nnd.val, prev: -1, next: nnd.next }
+            ) else DrainError.Oom
+        } else {
+            ch.tail = -1
+        }
+    } else {
+        ch.tail = nd.prev
+        if ch.tail >= 0 {
+            let pnd = try list_get(read l.nodes, ch.tail) else DrainError.Oom
+            try list_set(
+                inout l.nodes,
+                ch.tail,
+                ListNode { val: pnd.val, prev: pnd.prev, next: -1 }
+            ) else DrainError.Oom
+        } else {
+            ch.head = -1
+        }
+    }
+    try free_slot(inout l, pop_idx)
+    ch.count = ch.count -% 1
+    if ch.count <= 0 {
+        _ = map_remove(inout l.heads, read key)
+    } else {
+        _ = try map_put(inout l.heads, read key, ch) else DrainError.Oom
+    }
+    return ok(out_val)
+}
+
+pub fn is_list_cmd[r](cmd: Slice(r)) -> Bool {
+    return Str.eq_ci(cmd, str_slice("LPUSH")) or
+    Str.eq_ci(cmd, str_slice("RPUSH")) or
+    Str.eq_ci(cmd, str_slice("LPOP")) or
+    Str.eq_ci(cmd, str_slice("RPOP")) or
+    Str.eq_ci(cmd, str_slice("LLEN")) or
+    Str.eq_ci(cmd, str_slice("LRANGE")) or
+    Str.eq_ci(cmd, str_slice("LINDEX")) or
+    Str.eq_ci(cmd, str_slice("LSET")) or
+    Str.eq_ci(cmd, str_slice("LREM")) or
+    Str.eq_ci(cmd, str_slice("LTRIM"))
+}
+
+fn cmd_push[r](
+    l: inout ListStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    to_left: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for list push command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    var nlen = 0
+    var i = 2
+    while i < argc {
+        let vsl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        nlen = try push_one(inout l, ksl, vsl, to_left)
+        i = i +% 1
+    }
+    if aof_en {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_int(inout out, nlen)
+}
+
+fn cmd_pop[r](
+    l: inout ListStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    from_left: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc != 2 and argc != 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for list pop command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    if argc == 2 {
+        match pop_one_bytes(inout l, read kb, from_left) {
+            ok(v) => {
+                if aof_en {
+                    try Resp.encode_raw_cmd(inout aof, raw, read args)
+                }
+                return Resp.write_bulk_bytes(inout out, read v)
+            }
+            err(_) => {
+                return Resp.write_null(inout out)
+            }
+        }
+    }
+    let csl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    var count = 0
+    match slice_parse_int(csl) {
+        ok(c) => {
+            if c < 0 {
+                return Resp.write_err(inout out, str_slice("ERR value is out of range, must be positive"))
+            }
+            count = c
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is out of range, must be positive"))
+        }
+    }
+    if not map_has(read l.heads, read kb) {
+        return Resp.write_null(inout out)
+    }
+    with var items = try list_new(Bytes, 8) else DrainError.Oom {
+        var i = 0
+        while i < count {
+            match pop_one_bytes(inout l, read kb, from_left) {
+                ok(v) => {
+                    _ = try list_push(inout items, v) else DrainError.Oom
+                }
+                err(_) => {
+                    break
+                }
+            }
+            i = i +% 1
+        }
+        let got = list_len(read items)
+        if aof_en and got > 0 {
+            try Resp.encode_raw_cmd(inout aof, raw, read args)
+        }
+        try Resp.write_array_header(inout out, got)
+        var j = 0
+        while j < got {
+            let it = try list_get(read items, j) else DrainError.Oom
+            try Resp.write_bulk_bytes(inout out, read it)
+            j = j +% 1
+        }
+    } close list_free(take items)
+    return ok(())
+}
+
+fn cmd_lrange[r](l: read ListStore, raw: Slice(r), args: read List(ArgSpan), out: inout ByteBuf) -> Result(Unit, DrainError) {
+    if list_len(read args) != 4 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'lrange' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let ssl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let esl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var s = 0
+    var e = 0
+    match slice_parse_int(ssl) {
+        ok(v) => {
+            s = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    match slice_parse_int(esl) {
+        ok(v) => {
+            e = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    match map_get_slice(read l.heads, ksl) {
+        ok(ch) => {
+            let n = ch.count
+            if s < 0 {
+                s = n +% s
+            }
+            if e < 0 {
+                e = n +% e
+            }
+            if s < 0 {
+                s = 0
+            }
+            if e >= n {
+                e = n -% 1
+            }
+            if s > e or s >= n {
+                return Resp.write_array_header(inout out, 0)
+            }
+            let total = (e -% s) +% 1
+            try Resp.write_array_header(inout out, total)
+            var idx = ch.head
+            var pos = 0
+            while idx >= 0 and pos <= e {
+                let nd = try list_get(read l.nodes, idx) else DrainError.Oom
+                if pos >= s {
+                    try Resp.write_bulk_bytes(inout out, read nd.val)
+                }
+                idx = nd.next
+                pos = pos +% 1
+            }
+            return ok(())
+        }
+        err(_) => {
+            return Resp.write_array_header(inout out, 0)
+        }
+    }
+}
+
+fn cmd_lindex[r](l: read ListStore, raw: Slice(r), args: read List(ArgSpan), out: inout ByteBuf) -> Result(Unit, DrainError) {
+    if list_len(read args) != 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'lindex' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let isl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    var target = 0
+    match slice_parse_int(isl) {
+        ok(v) => {
+            target = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    match map_get_slice(read l.heads, ksl) {
+        ok(ch) => {
+            if target < 0 {
+                target = ch.count +% target
+            }
+            if target < 0 or target >= ch.count {
+                return Resp.write_null(inout out)
+            }
+            var idx = ch.head
+            var pos = 0
+            while idx >= 0 {
+                let nd = try list_get(read l.nodes, idx) else DrainError.Oom
+                if pos == target {
+                    return Resp.write_bulk_bytes(inout out, read nd.val)
+                }
+                idx = nd.next
+                pos = pos +% 1
+            }
+            return Resp.write_null(inout out)
+        }
+        err(_) => {
+            return Resp.write_null(inout out)
+        }
+    }
+}
+
+fn cmd_lset[r](
+    l: inout ListStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 4 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'lset' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let isl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let vsl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var target = 0
+    match slice_parse_int(isl) {
+        ok(v) => {
+            target = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    var ch = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get_slice(read l.heads, ksl) {
+        ok(existing) => {
+            ch = existing
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR no such key"))
+        }
+    }
+    if target < 0 {
+        target = ch.count +% target
+    }
+    if target < 0 or target >= ch.count {
+        return Resp.write_err(inout out, str_slice("ERR index out of range"))
+    }
+    var idx = ch.head
+    var pos = 0
+    while idx >= 0 {
+        let nd = try list_get(read l.nodes, idx) else DrainError.Oom
+        if pos == target {
+            let vb = try bytes_from_slice(vsl) else DrainError.Oom
+            try list_set(inout l.nodes, idx, ListNode { val: vb, prev: nd.prev, next: nd.next }) else DrainError.Oom
+            if aof_en {
+                try Resp.encode_raw_cmd(inout aof, raw, read args)
+            }
+            return Resp.write_ok(inout out)
+        }
+        idx = nd.next
+        pos = pos +% 1
+    }
+    return Resp.write_err(inout out, str_slice("ERR index out of range"))
+}
+
+fn cmd_lrem[r](
+    l: inout ListStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 4 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'lrem' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let csl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let vsl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var cnt = 0
+    match slice_parse_int(csl) {
+        ok(v) => {
+            cnt = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    var ch = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get(read l.heads, read kb) {
+        ok(existing) => {
+            ch = existing
+        }
+        err(_) => {
+            return Resp.write_int(inout out, 0)
+        }
+    }
+    var from_tail = false
+    var limit = cnt
+    if cnt < 0 {
+        from_tail = true
+        limit = 0 -% cnt
+    }
+    var idx = ch.head
+    if from_tail {
+        idx = ch.tail
+    }
+    var removed = 0
+    while idx >= 0 and (limit == 0 or removed < limit) {
+        let nd = try list_get(read l.nodes, idx) else DrainError.Oom
+        var step_next = nd.next
+        if from_tail {
+            step_next = nd.prev
+        }
+        if slice_eq_bytes(vsl, read nd.val) {
+            if nd.prev >= 0 {
+                let pnd = try list_get(read l.nodes, nd.prev) else DrainError.Oom
+                try list_set(
+                    inout l.nodes,
+                    nd.prev,
+                    ListNode { val: pnd.val, prev: pnd.prev, next: nd.next }
+                ) else DrainError.Oom
+            } else {
+                ch.head = nd.next
+            }
+            if nd.next >= 0 {
+                let nnd = try list_get(read l.nodes, nd.next) else DrainError.Oom
+                try list_set(
+                    inout l.nodes,
+                    nd.next,
+                    ListNode { val: nnd.val, prev: nd.prev, next: nnd.next }
+                ) else DrainError.Oom
+            } else {
+                ch.tail = nd.prev
+            }
+            try free_slot(inout l, idx)
+            ch.count = ch.count -% 1
+            removed = removed +% 1
+        }
+        idx = step_next
+    }
+    if ch.count <= 0 {
+        _ = map_remove(inout l.heads, read kb)
+    } else {
+        _ = try map_put(inout l.heads, read kb, ch) else DrainError.Oom
+    }
+    if aof_en and removed > 0 {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_int(inout out, removed)
+}
+
+fn cmd_ltrim[r](
+    l: inout ListStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 4 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'ltrim' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let ssl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let esl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var s = 0
+    var e = 0
+    match slice_parse_int(ssl) {
+        ok(v) => {
+            s = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    match slice_parse_int(esl) {
+        ok(v) => {
+            e = v
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    var cur = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get(read l.heads, read kb) {
+        ok(existing) => {
+            cur = existing
+        }
+        err(_) => {
+            return Resp.write_ok(inout out)
+        }
+    }
+    let n = cur.count
+    if s < 0 {
+        s = n +% s
+    }
+    if e < 0 {
+        e = n +% e
+    }
+    if s < 0 {
+        s = 0
+    }
+    if e >= n {
+        e = n -% 1
+    }
+    if s > e or s >= n {
+        try del_key(inout l, read kb)
+        if aof_en {
+            try Resp.encode_raw_cmd(inout aof, raw, read args)
+        }
+        return Resp.write_ok(inout out)
+    }
+    var pos = 0
+    var idx = cur.head
+    while idx >= 0 {
+        let nd = try list_get(read l.nodes, idx) else DrainError.Oom
+        let nxt = nd.next
+        if pos < s or pos > e {
+            if nd.prev >= 0 {
+                let pnd = try list_get(read l.nodes, nd.prev) else DrainError.Oom
+                try list_set(
+                    inout l.nodes,
+                    nd.prev,
+                    ListNode { val: pnd.val, prev: pnd.prev, next: nd.next }
+                ) else DrainError.Oom
+            } else {
+                cur.head = nd.next
+            }
+            if nd.next >= 0 {
+                let nnd = try list_get(read l.nodes, nd.next) else DrainError.Oom
+                try list_set(
+                    inout l.nodes,
+                    nd.next,
+                    ListNode { val: nnd.val, prev: nd.prev, next: nnd.next }
+                ) else DrainError.Oom
+            } else {
+                cur.tail = nd.prev
+            }
+            try free_slot(inout l, idx)
+            cur.count = cur.count -% 1
+        }
+        idx = nxt
+        pos = pos +% 1
+    }
+    _ = try map_put(inout l.heads, read kb, cur) else DrainError.Oom
+    if aof_en {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_ok(inout out)
+}
+
+pub fn dispatch[r](
+    l: inout ListStore,
+    cmd: Slice(r),
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Bool, DrainError) {
+    if Str.eq_ci(cmd, str_slice("LPUSH")) {
+        try cmd_push(inout l, raw, read args, inout out, inout aof, aof_en, true)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("RPUSH")) {
+        try cmd_push(inout l, raw, read args, inout out, inout aof, aof_en, false)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("LPOP")) {
+        try cmd_pop(inout l, raw, read args, inout out, inout aof, aof_en, true)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("RPOP")) {
+        try cmd_pop(inout l, raw, read args, inout out, inout aof, aof_en, false)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("LLEN")) {
+        if list_len(read args) != 2 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'llen' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        match map_get_slice(read l.heads, ksl) {
+            ok(ch) => {
+                try Resp.write_int(inout out, ch.count)
+            }
+            err(_) => {
+                try Resp.write_int(inout out, 0)
+            }
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("LRANGE")) {
+        try cmd_lrange(read l, raw, read args, inout out)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("LINDEX")) {
+        try cmd_lindex(read l, raw, read args, inout out)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("LSET")) {
+        try cmd_lset(inout l, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("LREM")) {
+        try cmd_lrem(inout l, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("LTRIM")) {
+        try cmd_ltrim(inout l, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    return ok(false)
+}
+
+test "list store handles LPUSH, RPUSH, LPOP, RPOP, LRANGE, LSET, LREM, LTRIM" {
+    with var l = try make() else 1 {
+        with var out = try buf_new(128) else 2 {
+            with var aof = try buf_new(128) else 3 {
+                with var args = try list_new(ArgSpan, 8) else 4 {
+                    let c1 = "RPUSH q a b c\r\n"
+                    let s1 = try bytes_slice(read c1, 0, bytes_len(read c1)) else 5
+                    _ = try Resp.parse_command(s1, 0, inout args) else 6
+                    expect(try dispatch(inout l, str_slice("RPUSH"), s1, read args, inout out, inout aof, true) else 7)
+                    expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 8, str_slice(":3\r\n")))
+                    buf_clear(inout out)
+                    let c2 = "LPOP q\r\n"
+                    let s2 = try bytes_slice(read c2, 0, bytes_len(read c2)) else 9
+                    _ = try Resp.parse_command(s2, 0, inout args) else 10
+                    expect(try dispatch(inout l, str_slice("LPOP"), s2, read args, inout out, inout aof, true) else 11)
+                    expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 12, str_slice("$1\r\na\r\n")))
+                } close list_free(take args)
+            } close buf_free(take aof)
+        } close buf_free(take out)
+    } close free_store(take l)
+}

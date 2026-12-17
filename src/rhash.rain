@@ -1,0 +1,644 @@
+module RHash
+
+import std.Str
+import Types
+import Resp
+
+pub linear struct HashStore {
+    heads: Map(Bytes, ChainHead),
+    index: Map(Bytes, Int),
+    nodes: List(HashNode),
+    free: List(Int)
+}
+
+pub fn make() -> Result(HashStore, DrainError) {
+    let a = try map_new(Bytes, ChainHead, 16) else DrainError.Oom
+    match map_new(Bytes, Int, 32) {
+        ok(b) => {
+            match list_new(HashNode, 32) {
+                ok(c) => {
+                    match list_new(Int, 16) {
+                        ok(d) => {
+                            return ok(HashStore { heads: a, index: b, nodes: c, free: d })
+                        }
+                        err(_) => {
+                            map_free(take a)
+                            map_free(take b)
+                            list_free(take c)
+                            return err(DrainError.Oom)
+                        }
+                    }
+                }
+                err(_) => {
+                    map_free(take a)
+                    map_free(take b)
+                    return err(DrainError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            map_free(take a)
+            return err(DrainError.Oom)
+        }
+    }
+}
+
+pub fn free_store(h: take HashStore) -> Unit {
+    let HashStore { heads: a, index: b, nodes: c, free: d } = h
+    map_free(take a)
+    map_free(take b)
+    list_free(take c)
+    list_free(take d)
+}
+
+pub fn clear(h: inout HashStore) -> Unit {
+    map_clear(inout h.heads)
+    map_clear(inout h.index)
+    list_clear(inout h.nodes)
+    list_clear(inout h.free)
+}
+
+pub fn has_key[r](h: read HashStore, ksl: Slice(r)) -> Bool {
+    return map_has_slice(read h.heads, ksl)
+}
+
+pub fn del_key(h: inout HashStore, key: read Bytes) -> Result(Unit, DrainError) {
+    match map_remove(inout h.heads, read key) {
+        ok(ch) => {
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+                let fsl = try bytes_slice(read nd.field, 0, bytes_len(read nd.field)) else DrainError.Oom
+                let pk = try Resp.encode_pair_bytes(read key, fsl)
+                _ = map_remove(inout h.index, read pk)
+                let nxt = nd.next
+                try list_set(inout h.nodes, idx, HashNode { field: "", val: "", prev: -1, next: -1 }) else DrainError.Oom
+                _ = try list_push(inout h.free, idx) else DrainError.Oom
+                idx = nxt
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+pub fn rename_key(h: inout HashStore, old_k: read Bytes, new_k: read Bytes) -> Result(Unit, DrainError) {
+    match map_remove(inout h.heads, read old_k) {
+        ok(ch) => {
+            _ = try map_put(inout h.heads, read new_k, ch) else DrainError.Oom
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+                let fsl = try bytes_slice(read nd.field, 0, bytes_len(read nd.field)) else DrainError.Oom
+                let opk = try Resp.encode_pair_bytes(read old_k, fsl)
+                let npk = try Resp.encode_pair_bytes(read new_k, fsl)
+                _ = map_remove(inout h.index, read opk)
+                _ = try map_put(inout h.index, read npk, idx) else DrainError.Oom
+                idx = nd.next
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+pub fn snapshot_key(h: read HashStore, k: read Bytes, out: inout ByteBuf) -> Result(Unit, DrainError) {
+    match map_get(read h.heads, read k) {
+        ok(ch) => {
+            if ch.count > 0 {
+                try Resp.write_array_header(inout out, 2 +% (ch.count *% 2))
+                try Resp.write_bulk_slice(inout out, str_slice("HSET"))
+                try Resp.write_bulk_bytes(inout out, read k)
+                var idx = ch.head
+                while idx >= 0 {
+                    let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+                    try Resp.write_bulk_bytes(inout out, read nd.field)
+                    try Resp.write_bulk_bytes(inout out, read nd.val)
+                    idx = nd.next
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+fn alloc_node(h: inout HashStore, nd: take HashNode) -> Result(Int, DrainError) {
+    if list_len(read h.free) > 0 {
+        let idx = try list_pop(inout h.free) else DrainError.Oom
+        try list_set(inout h.nodes, idx, nd) else DrainError.Oom
+        return ok(idx)
+    }
+    return map_err(list_push(inout h.nodes, nd), |_| => DrainError.Oom)
+}
+
+fn set_field[r1, r2, r3](
+    h: inout HashStore,
+    ksl: Slice(r1),
+    fsl: Slice(r2),
+    vsl: Slice(r3),
+    nx_only: Bool
+) -> Result(Int, DrainError) {
+    let pk = try Resp.encode_pair(ksl, fsl)
+    match map_get(read h.index, read pk) {
+        ok(idx) => {
+            if nx_only {
+                return ok(0)
+            }
+            let cur = try list_get(read h.nodes, idx) else DrainError.Oom
+            let vb = try bytes_from_slice(vsl) else DrainError.Oom
+            try list_set(
+                inout h.nodes,
+                idx,
+                HashNode { field: cur.field, val: vb, prev: cur.prev, next: cur.next }
+            ) else DrainError.Oom
+            return ok(0)
+        }
+        err(_) => {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            let fb = try bytes_from_slice(fsl) else DrainError.Oom
+            let vb = try bytes_from_slice(vsl) else DrainError.Oom
+            var ch = ChainHead { head: -1, tail: -1, count: 0 }
+            match map_get(read h.heads, read kb) {
+                ok(existing) => {
+                    ch = existing
+                }
+                err(_) => {
+                }
+            }
+            let idx = try alloc_node(
+                inout h,
+                HashNode { field: fb, val: vb, prev: ch.tail, next: -1 }
+            )
+            if ch.tail >= 0 {
+                let tnd = try list_get(read h.nodes, ch.tail) else DrainError.Oom
+                try list_set(
+                    inout h.nodes,
+                    ch.tail,
+                    HashNode { field: tnd.field, val: tnd.val, prev: tnd.prev, next: idx }
+                ) else DrainError.Oom
+            } else {
+                ch.head = idx
+            }
+            ch.tail = idx
+            ch.count = ch.count +% 1
+            _ = try map_put(inout h.heads, read kb, ch) else DrainError.Oom
+            _ = try map_put(inout h.index, read pk, idx) else DrainError.Oom
+            return ok(1)
+        }
+    }
+}
+
+pub fn is_hash_cmd[r](cmd: Slice(r)) -> Bool {
+    return Str.eq_ci(cmd, str_slice("HSET")) or
+    Str.eq_ci(cmd, str_slice("HMSET")) or
+    Str.eq_ci(cmd, str_slice("HSETNX")) or
+    Str.eq_ci(cmd, str_slice("HGET")) or
+    Str.eq_ci(cmd, str_slice("HMGET")) or
+    Str.eq_ci(cmd, str_slice("HDEL")) or
+    Str.eq_ci(cmd, str_slice("HEXISTS")) or
+    Str.eq_ci(cmd, str_slice("HLEN")) or
+    Str.eq_ci(cmd, str_slice("HGETALL")) or
+    Str.eq_ci(cmd, str_slice("HKEYS")) or
+    Str.eq_ci(cmd, str_slice("HVALS")) or
+    Str.eq_ci(cmd, str_slice("HINCRBY")) or
+    Str.eq_ci(cmd, str_slice("HINCRBYFLOAT"))
+}
+
+fn cmd_hset[r](
+    h: inout HashStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool,
+    nx_only: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if nx_only {
+        if argc != 4 {
+            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hsetnx' command"))
+        }
+    } else {
+        if argc < 4 or (argc & 1) != 0 {
+            return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hset' command"))
+        }
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    var added = 0
+    var i = 2
+    while i +% 1 < argc {
+        let fsl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let vsl = try Resp.arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Oom)
+        let a = try set_field(inout h, ksl, fsl, vsl, nx_only)
+        added = added +% a
+        i = i +% 2
+    }
+    if aof_en and (not nx_only or added > 0) {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_int(inout out, added)
+}
+
+fn cmd_hget[r](h: read HashStore, raw: Slice(r), args: read List(ArgSpan), out: inout ByteBuf) -> Result(Unit, DrainError) {
+    if list_len(read args) != 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hget' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let fsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let pk = try Resp.encode_pair(ksl, fsl)
+    match map_get(read h.index, read pk) {
+        ok(idx) => {
+            let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+            return Resp.write_bulk_bytes(inout out, read nd.val)
+        }
+        err(_) => {
+            return Resp.write_null(inout out)
+        }
+    }
+}
+
+fn cmd_hmget[r](h: read HashStore, raw: Slice(r), args: read List(ArgSpan), out: inout ByteBuf) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hmget' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    try Resp.write_array_header(inout out, argc -% 2)
+    var i = 2
+    while i < argc {
+        let fsl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let pk = try Resp.encode_pair(ksl, fsl)
+        match map_get(read h.index, read pk) {
+            ok(idx) => {
+                let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+                try Resp.write_bulk_bytes(inout out, read nd.val)
+            }
+            err(_) => {
+                try Resp.write_null(inout out)
+            }
+        }
+        i = i +% 1
+    }
+    return ok(())
+}
+
+fn cmd_hdel[r](
+    h: inout HashStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hdel' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    var ch = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get(read h.heads, read kb) {
+        ok(existing) => {
+            ch = existing
+        }
+        err(_) => {
+            return Resp.write_int(inout out, 0)
+        }
+    }
+    var removed = 0
+    var i = 2
+    while i < argc {
+        let fsl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let pk = try Resp.encode_pair(ksl, fsl)
+        match map_remove(inout h.index, read pk) {
+            ok(idx) => {
+                let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+                if nd.prev >= 0 {
+                    let pnd = try list_get(read h.nodes, nd.prev) else DrainError.Oom
+                    try list_set(
+                        inout h.nodes,
+                        nd.prev,
+                        HashNode { field: pnd.field, val: pnd.val, prev: pnd.prev, next: nd.next }
+                    ) else DrainError.Oom
+                } else {
+                    ch.head = nd.next
+                }
+                if nd.next >= 0 {
+                    let nnd = try list_get(read h.nodes, nd.next) else DrainError.Oom
+                    try list_set(
+                        inout h.nodes,
+                        nd.next,
+                        HashNode { field: nnd.field, val: nnd.val, prev: nd.prev, next: nnd.next }
+                    ) else DrainError.Oom
+                } else {
+                    ch.tail = nd.prev
+                }
+                try list_set(
+                    inout h.nodes,
+                    idx,
+                    HashNode { field: "", val: "", prev: -1, next: -1 }
+                ) else DrainError.Oom
+                _ = try list_push(inout h.free, idx) else DrainError.Oom
+                ch.count = ch.count -% 1
+                removed = removed +% 1
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    if ch.count <= 0 {
+        _ = map_remove(inout h.heads, read kb)
+    } else {
+        _ = try map_put(inout h.heads, read kb, ch) else DrainError.Oom
+    }
+    if aof_en and removed > 0 {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_int(inout out, removed)
+}
+
+fn cmd_hscan_all[r](
+    h: read HashStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    mode: Int
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 2 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for hash command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    match map_get_slice(read h.heads, ksl) {
+        ok(ch) => {
+            var arr_n = ch.count
+            if mode == 0 {
+                arr_n = ch.count *% 2
+            }
+            try Resp.write_array_header(inout out, arr_n)
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+                if mode == 0 or mode == 1 {
+                    try Resp.write_bulk_bytes(inout out, read nd.field)
+                }
+                if mode == 0 or mode == 2 {
+                    try Resp.write_bulk_bytes(inout out, read nd.val)
+                }
+                idx = nd.next
+            }
+            return ok(())
+        }
+        err(_) => {
+            return Resp.write_array_header(inout out, 0)
+        }
+    }
+}
+
+fn cmd_hincrby[r](
+    h: inout HashStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 4 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hincrby' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let fsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let dsl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var delta = 0
+    match slice_parse_int(dsl) {
+        ok(d) => {
+            delta = d
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+        }
+    }
+    var cur_i = 0
+    let pk = try Resp.encode_pair(ksl, fsl)
+    match map_get(read h.index, read pk) {
+        ok(idx) => {
+            let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+            let vsl = try bytes_slice(read nd.val, 0, bytes_len(read nd.val)) else DrainError.Oom
+            match slice_parse_int(vsl) {
+                ok(v) => {
+                    cur_i = v
+                }
+                err(_) => {
+                    return Resp.write_err(inout out, str_slice("ERR hash value is not an integer"))
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    var next_i = 0
+    match add_checked(cur_i, delta) {
+        ok(nv) => {
+            next_i = nv
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR increment or decrement would overflow"))
+        }
+    }
+    with var nb = try buf_new(32) else DrainError.Oom {
+        try buf_append_int(inout nb, next_i) else DrainError.Oom
+        let nsl = try buf_slice(read nb, 0, buf_len(read nb)) else DrainError.Oom
+        _ = try set_field(inout h, ksl, fsl, nsl, false)
+        if aof_en {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            let fb = try bytes_from_slice(fsl) else DrainError.Oom
+            try Resp.write_array_header(inout aof, 4)
+            try Resp.write_bulk_slice(inout aof, str_slice("HSET"))
+            try Resp.write_bulk_bytes(inout aof, read kb)
+            try Resp.write_bulk_bytes(inout aof, read fb)
+            try Resp.write_bulk_slice(inout aof, nsl)
+        }
+    } close buf_free(take nb)
+    return Resp.write_int(inout out, next_i)
+}
+
+fn cmd_hincrbyfloat[r](
+    h: inout HashStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 4 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hincrbyfloat' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let fsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+    let dsl = try Resp.arg_slice(raw, try list_get(read args, 3) else DrainError.Oom)
+    var delta = 0.0
+    match slice_parse_float(dsl) {
+        ok(d) => {
+            delta = d
+        }
+        err(_) => {
+            return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+        }
+    }
+    if not float_is_finite(delta) {
+        return Resp.write_err(inout out, str_slice("ERR value is not a valid float"))
+    }
+    var cur_f = 0.0
+    let pk = try Resp.encode_pair(ksl, fsl)
+    match map_get(read h.index, read pk) {
+        ok(idx) => {
+            let nd = try list_get(read h.nodes, idx) else DrainError.Oom
+            let vsl = try bytes_slice(read nd.val, 0, bytes_len(read nd.val)) else DrainError.Oom
+            match slice_parse_float(vsl) {
+                ok(v) => {
+                    cur_f = v
+                }
+                err(_) => {
+                    return Resp.write_err(inout out, str_slice("ERR hash value is not a float"))
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    let next_f = cur_f + delta
+    if not float_is_finite(next_f) {
+        return Resp.write_err(inout out, str_slice("ERR increment would produce NaN or Infinity"))
+    }
+    with var fb = try buf_new(48) else DrainError.Oom {
+        try Resp.format_float_trim(next_f, inout fb)
+        let fstr = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+        _ = try set_field(inout h, ksl, fsl, fstr, false)
+        if aof_en {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            let fdb = try bytes_from_slice(fsl) else DrainError.Oom
+            try Resp.write_array_header(inout aof, 4)
+            try Resp.write_bulk_slice(inout aof, str_slice("HSET"))
+            try Resp.write_bulk_bytes(inout aof, read kb)
+            try Resp.write_bulk_bytes(inout aof, read fdb)
+            try Resp.write_bulk_slice(inout aof, fstr)
+        }
+        try Resp.write_bulk_slice(inout out, fstr)
+    } close buf_free(take fb)
+    return ok(())
+}
+
+pub fn dispatch[r](
+    h: inout HashStore,
+    cmd: Slice(r),
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Bool, DrainError) {
+    if Str.eq_ci(cmd, str_slice("HSET")) or Str.eq_ci(cmd, str_slice("HMSET")) {
+        try cmd_hset(inout h, raw, read args, inout out, inout aof, aof_en, false)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HSETNX")) {
+        try cmd_hset(inout h, raw, read args, inout out, inout aof, aof_en, true)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HGET")) {
+        try cmd_hget(read h, raw, read args, inout out)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HMGET")) {
+        try cmd_hmget(read h, raw, read args, inout out)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HDEL")) {
+        try cmd_hdel(inout h, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HEXISTS")) {
+        if list_len(read args) != 3 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hexists' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        let fsl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+        let pk = try Resp.encode_pair(ksl, fsl)
+        if map_has(read h.index, read pk) {
+            try Resp.write_int(inout out, 1)
+        } else {
+            try Resp.write_int(inout out, 0)
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HLEN")) {
+        if list_len(read args) != 2 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'hlen' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        match map_get_slice(read h.heads, ksl) {
+            ok(ch) => {
+                try Resp.write_int(inout out, ch.count)
+            }
+            err(_) => {
+                try Resp.write_int(inout out, 0)
+            }
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HGETALL")) {
+        try cmd_hscan_all(read h, raw, read args, inout out, 0)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HKEYS")) {
+        try cmd_hscan_all(read h, raw, read args, inout out, 1)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HVALS")) {
+        try cmd_hscan_all(read h, raw, read args, inout out, 2)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HINCRBY")) {
+        try cmd_hincrby(inout h, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("HINCRBYFLOAT")) {
+        try cmd_hincrbyfloat(inout h, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    return ok(false)
+}
+
+test "hash store handles HSET, HGET, HDEL, HLEN, HINCRBY" {
+    with var h = try make() else 1 {
+        with var out = try buf_new(128) else 2 {
+            with var aof = try buf_new(128) else 3 {
+                with var args = try list_new(ArgSpan, 8) else 4 {
+                    let c1 = "HSET h f1 v1 f2 10\r\n"
+                    let s1 = try bytes_slice(read c1, 0, bytes_len(read c1)) else 5
+                    _ = try Resp.parse_command(s1, 0, inout args) else 6
+                    expect(try dispatch(inout h, str_slice("HSET"), s1, read args, inout out, inout aof, true) else 7)
+                    expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 8, str_slice(":2\r\n")))
+                    buf_clear(inout out)
+                    let c2 = "HINCRBY h f2 5\r\n"
+                    let s2 = try bytes_slice(read c2, 0, bytes_len(read c2)) else 9
+                    _ = try Resp.parse_command(s2, 0, inout args) else 10
+                    expect(try dispatch(inout h, str_slice("HINCRBY"), s2, read args, inout out, inout aof, true) else 11)
+                    expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 12, str_slice(":15\r\n")))
+                    buf_clear(inout out)
+                    let c3 = "HDEL h f1 f2\r\n"
+                    let s3 = try bytes_slice(read c3, 0, bytes_len(read c3)) else 13
+                    _ = try Resp.parse_command(s3, 0, inout args) else 14
+                    expect(try dispatch(inout h, str_slice("HDEL"), s3, read args, inout out, inout aof, true) else 15)
+                    expect(not has_key(read h, str_slice("h")))
+                } close list_free(take args)
+            } close buf_free(take aof)
+        } close buf_free(take out)
+    } close free_store(take h)
+}

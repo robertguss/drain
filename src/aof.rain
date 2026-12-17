@@ -2,6 +2,12 @@ module Aof
 
 import Types
 import Resp
+import RHash
+import RList
+import RSet
+import ZSet
+import Db
+import PubSub
 import Store
 
 pub fn write_all_file(f: read File, data: read ByteBuf) -> Result(Unit, DrainError) with Files {
@@ -35,8 +41,7 @@ pub fn write_all_file(f: read File, data: read ByteBuf) -> Result(Unit, DrainErr
 
 pub fn replay_aof(
     path: read Bytes,
-    vals: inout Map(Bytes, Bytes),
-    expires: inout Map(Bytes, Int),
+    db: inout Db,
     stats: inout ServerStats,
     now_ms: Int
 ) -> Result(Int, DrainError) with Files {
@@ -66,41 +71,43 @@ pub fn replay_aof(
         var rew = false
         var quit = false
         var cname = ""
-        with var args = try list_new(ArgSpan, 8) else DrainError.Oom {
-            with var out = try buf_new(128) else DrainError.Oom {
-                with var dummy_aof = try buf_new(16) else DrainError.Oom {
-                    var pos = 0
-                    while pos < n {
-                        match Resp.parse_command(sl, pos, inout args) {
-                            ok(pr) => {
-                                buf_clear(inout out)
-                                try Store.exec_command(
-                                    inout vals,
-                                    inout expires,
-                                    inout stats,
-                                    sl,
-                                    read args,
-                                    now_ms,
-                                    inout auth,
-                                    "",
-                                    inout out,
-                                    inout dummy_aof,
-                                    false,
-                                    inout rew,
-                                    inout quit,
-                                    inout cname
-                                )
-                                applied = applied +% 1
-                                pos = pos +% pr.consumed
-                            }
-                            err(_) => {
-                                break
+        with var ps = try PubSub.make_pubsub() {
+            with var args = try list_new(ArgSpan, 8) else DrainError.Oom {
+                with var out = try buf_new(128) else DrainError.Oom {
+                    with var dummy_aof = try buf_new(16) else DrainError.Oom {
+                        var pos = 0
+                        while pos < n {
+                            match Resp.parse_command(sl, pos, inout args) {
+                                ok(pr) => {
+                                    buf_clear(inout out)
+                                    try Store.exec_command(
+                                        inout db,
+                                        inout ps,
+                                        inout stats,
+                                        sl,
+                                        read args,
+                                        now_ms,
+                                        inout auth,
+                                        "",
+                                        inout out,
+                                        inout dummy_aof,
+                                        false,
+                                        inout rew,
+                                        inout quit,
+                                        inout cname
+                                    )
+                                    applied = applied +% 1
+                                    pos = pos +% pr.consumed
+                                }
+                                err(_) => {
+                                    break
+                                }
                             }
                         }
-                    }
-                } close buf_free(take dummy_aof)
-            } close buf_free(take out)
-        } close list_free(take args)
+                    } close buf_free(take dummy_aof)
+                } close buf_free(take out)
+            } close list_free(take args)
+        } close PubSub.close_pubsub(take ps)
     } close buf_free(take raw)
     return ok(applied)
 }
@@ -126,39 +133,38 @@ pub fn rewrite_atomic(
     return ok(())
 }
 
-test "aof replays valid records, tolerates torn tail, and rewrites atomically" {
+test "aof replays multi-type records, tolerates torn tail, and rewrites atomically" {
     handle Files with OsFiles {
-        let p = "/tmp/drain_test_aof.aof"
+        let p = "/tmp/drain_test_aof_m2.aof"
         _ = file_remove(read p)
-        with var payload = try buf_new(128) else 1 {
+        with var payload = try buf_new(256) else 1 {
             try Resp.encode_cmd_3(inout payload, str_slice("SET"), "a", "1") else 2
-            try Resp.encode_cmd_3(inout payload, str_slice("SET"), "b", "2") else 3
-            try buf_append_bytes(inout payload, "*3\r\n$3\r\nSET\r\n$1\r\nc\r\n$5\r\ntorn") else 4
-            with f = try file_open(read p, 1) else 5 {
-                try write_all_file(read f, read payload) else 6
-                try file_sync_fd(read f) else 7
+            try buf_append_bytes(inout payload, "*4\r\n$4\r\nHSET\r\n$1\r\nh\r\n$1\r\nf\r\n$1\r\nv\r\n") else 3
+            try buf_append_bytes(inout payload, "*4\r\n$5\r\nRPUSH\r\n$1\r\nl\r\n$1\r\nx\r\n$1\r\ny\r\n") else 4
+            try buf_append_bytes(inout payload, "*3\r\n$4\r\nSADD\r\n$1\r\ns\r\n$1\r\nm\r\n") else 5
+            try buf_append_bytes(inout payload, "*4\r\n$4\r\nZADD\r\n$1\r\nz\r\n$3\r\n1.5\r\n$1\r\np\r\n") else 6
+            try buf_append_bytes(inout payload, "*3\r\n$3\r\nSET\r\n$1\r\nc\r\n$5\r\ntorn") else 7
+            with f = try file_open(read p, 1) else 8 {
+                try write_all_file(read f, read payload) else 9
+                try file_sync_fd(read f) else 10
             } close file_close(take f)
         } close buf_free(take payload)
-        with var vals = try map_new(Bytes, Bytes, 16) else 8 {
-            with var expires = try map_new(Bytes, Int, 8) else 9 {
-                var st = Types.make_stats(1000)
-                let applied = try replay_aof(read p, inout vals, inout expires, inout st, 1000) else 10
-                expect_eq(applied, 2)
-                expect_eq(map_len(read vals), 2)
-                with var snap = try buf_new(128) else 11 {
-                    try Store.snapshot_aof(read vals, read expires, 1000, inout snap) else 12
-                    try rewrite_atomic(read p, read snap) else 13
-                } close buf_free(take snap)
-            } close map_free(take expires)
-        } close map_free(take vals)
-        with var vals2 = try map_new(Bytes, Bytes, 16) else 14 {
-            with var expires2 = try map_new(Bytes, Int, 8) else 15 {
-                var st2 = Types.make_stats(1000)
-                let applied2 = try replay_aof(read p, inout vals2, inout expires2, inout st2, 1000) else 16
-                expect_eq(applied2, 2)
-                expect_eq(map_len(read vals2), 2)
-            } close map_free(take expires2)
-        } close map_free(take vals2)
+        with var db = try Db.make_db() else 11 {
+            var st = Types.make_stats(1000)
+            let applied = try replay_aof(read p, inout db, inout st, 1000) else 12
+            expect_eq(applied, 5)
+            expect_eq(Db.key_count(read db), 5)
+            with var snap = try buf_new(256) else 13 {
+                try Db.snapshot_aof(read db, 1000, inout snap) else 14
+                try rewrite_atomic(read p, read snap) else 15
+            } close buf_free(take snap)
+        } close Db.close_db(take db)
+        with var db2 = try Db.make_db() else 16 {
+            var st2 = Types.make_stats(1000)
+            let applied2 = try replay_aof(read p, inout db2, inout st2, 1000) else 17
+            expect_eq(applied2, 5)
+            expect_eq(Db.key_count(read db2), 5)
+        } close Db.close_db(take db2)
         _ = file_remove(read p)
     }
 }

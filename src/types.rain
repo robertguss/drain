@@ -1,42 +1,74 @@
 module Types
 
-derive(Eq)
-pub enum DrainError {
+derive(Eq) pub enum DrainError {
     Incomplete,
     Protocol,
-    Io(Int),
     BadArgs,
-    Oom
+    Oom,
+    Io(Int)
 }
 
-derive(Eq)
-pub enum FsyncMode {
+derive(Eq) pub enum FsyncMode {
     Always,
     EverySec,
     No
+}
+
+pub const KEY_NONE: Int = 0
+pub const KEY_STRING: Int = 1
+pub const KEY_HASH: Int = 2
+pub const KEY_LIST: Int = 3
+pub const KEY_SET: Int = 4
+pub const KEY_ZSET: Int = 5
+
+pub value struct ChainHead {
+    head: Int,
+    tail: Int,
+    count: Int
+}
+
+pub struct HashNode {
+    field: Bytes,
+    val: Bytes,
+    prev: Int,
+    next: Int
+}
+
+pub struct ListNode {
+    val: Bytes,
+    prev: Int,
+    next: Int
+}
+
+pub struct SetNode {
+    member: Bytes,
+    prev: Int,
+    next: Int
+}
+
+pub struct ZSetNode {
+    member: Bytes,
+    score: Float64,
+    prev: Int,
+    next: Int
 }
 
 pub struct ServerConfig {
     host: Bytes,
     port: Int,
     aof_path: Bytes,
-    fsync: FsyncMode,
-    requirepass: Bytes,
-    read_timeout_ms: Int
+    fsync_mode: FsyncMode,
+    requirepass: Bytes
 }
 
 pub value struct ServerStats {
+    start_ms: Int,
     total_conns: Int,
     active_conns: Int,
     total_cmds: Int,
-    expired_keys: Int,
-    aof_rewrites: Int,
-    start_ms: Int,
-    last_fsync_ms: Int,
-    aof_dirty: Bool,
-    shutting_down: Bool
+    expired_keys: Int
 }
 
 pub fn make_stats(now_ms: Int) -> ServerStats {
-    return ServerStats { total_conns: 0, active_conns: 0, total_cmds: 0, expired_keys: 0, aof_rewrites: 0, start_ms: now_ms, last_fsync_ms: now_ms, aof_dirty: false, shutting_down: false }
+    return ServerStats { start_ms: now_ms, total_conns: 0, active_conns: 0, total_cmds: 0, expired_keys: 0 }
 }

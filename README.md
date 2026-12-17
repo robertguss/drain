@@ -1,35 +1,30 @@
 # drain
 
-A Redis Core-compatible, pipelined RESP2 server written from scratch in [Rain](https://github.com/robertguss/rain) (`0.9.0`), with deterministic VOPR fault simulation (`rain sim`), group-commit AOF persistence, and zero external C dependencies.
+A Redis Core-compatible, pipelined RESP2 server written from scratch in [Rain](https://github.com/robertguss/rain) (`0.9.1-dev`), with Strings, Hashes, Lists + `BLPOP`/`BRPOP`, Sets, Sorted Sets (ZSETs), `MULTI`/`EXEC`/`DISCARD`, Pub/Sub, group-commit AOF + `BGREWRITEAOF`, deterministic VOPR fault simulation (`rain sim`), and zero external C dependencies.
 
-## Verified Milestone 1 Snapshot
+## Verified Milestone 2 Snapshot
 
 | Metric | Verified Result |
 | --- | --- |
-| Codebase | **3,175 LOC** across 8 zero-comment `.rain` modules (`rain format --check --forbid-comments`) |
-| Release binary size (`--release`) | **352 KB** (x86_64 Linux, zero external C deps) |
-| Idle / post-bench RSS | **3.3 MB** idle, **3.75 MB** in-memory / **4.1 MB** AOF `everysec` under 16 clients |
-| Throughput (in-memory, 16c `P=16`) | **729,561 `SET` ops/sec**, **761,814 `GET` ops/sec** |
-| Throughput (in-memory, 1c `P=1`) | **41,682 `SET` ops/sec**, **45,839 `GET` ops/sec** |
-| Throughput (AOF `everysec`, 16c `P=16`) | **510,724 `SET` ops/sec**, **870,492 `GET` ops/sec** |
-| External client compatibility | **24/24** live `redis-py 8.2.1` checks (`NOAUTH`, `WRONGPASS`, binary 8KB payloads, pipelines, `BGREWRITEAOF`, `SIGTERM` drain + AOF restart recovery) |
-| Unit & sanitized live leak checks | **5/5** modules pass under `RAIN_CHECK_LEAKS=1` + ASan/UBSan/LSan; live server `SIGTERM` exits `rc=0` with **0 leaks** |
-| Deterministic VOPR (`rain sim`) | **200/200** sanitized seeds passed (`0` failures, `0` overflows, `7,945` events, `1,191` injected faults across `net,files,clock,oom,sched,crash`) |
+| Codebase | **7,423 LOC** across 14 zero-comment `.rain` modules (`rain format --check --forbid-comments src/`) |
+| Release binary size (`--release`) | **652 KB** (x86_64 Linux, zero external C deps) |
+| Idle / post-bench RSS | **3.6 MB** idle, **4.4 MB** post-bench under 16 concurrent clients |
+| Throughput (in-memory, 16c `P=16`) | **970,459 `SET`/s** · **851,508 `GET`/s** · **985,737 `HSET`/s** · **912,448 `HGET`/s** · **1,048,796 `ZADD`/s** |
+| External client compatibility | **16/16** live `redis-py 8.2.1` Milestone 2 suites (Strings, Hashes, Lists, `BLPOP`/`BRPOP` timeout + indefinite `when ... retry` wakeup, Sets, ZSETs, `WRONGTYPE`, `MULTI`/`EXEC`/`DISCARD`, live `SUBSCRIBE`/`PSUBSCRIBE`/`PUBLISH`, `BGREWRITEAOF`, `SIGTERM` drain + 5-type AOF restart recovery) |
+| Unit & sanitized live leak checks | **10/10** modules pass under `RAIN_CHECK_LEAKS=1` + ASan/UBSan/LSan; live Milestone 2 server `SIGTERM` exits `rc=0` with **0 leaks** |
+| Deterministic VOPR (`rain sim`) | **200/200** sanitized seeds passed (`0` failures, `0` overflows, `3,474` events, `497` injected faults across `net,files,clock,oom,sched,crash`) |
 
 ## Architecture
 
-- [`src/resp.rain`](src/resp.rain): Zero-copy RESP2 + inline pipelined parser (`ArgSpan` slices directly into the connection receive buffer) and RESP2 wire encoder.
-- [`src/glob.rain`](src/glob.rain): Full Redis glob matcher (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, `\x` escapes).
-- [`src/store.rain`](src/store.rain): Zero-copy `GET` via `map_get_view`, separate TTL expiration map, lazy + active expiry sweep, and canonical AOF snapshot generation.
-- [`src/aof.rain`](src/aof.rain): Torn-tail-safe AOF replay and atomic `BGREWRITEAOF` (`tmp` -> `fsync` -> `rename`).
-- [`src/server.rain`](src/server.rain): `Evented` M:N fiber TCP server, single-`when` pipelined batch execution across `Cown`-owned state, dedicated group-commit AOF writer fiber (`always`/`everysec`/`no`), background `BGREWRITEAOF`, periodic TTL sweep, and graceful `SIGTERM`/`SIGINT` drain.
-- [`src/sim_vopr.rain`](src/sim_vopr.rain): Deterministic `rain sim` harness exercising concurrent clients, `BGREWRITEAOF`, `sim_crash_recover()`, `clock_tick()`, AOF replay, and TTL expiry under combined fault injection.
-
-## Supported Commands (Milestone 1)
-
-- **Strings:** `GET`, `SET` (`EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`, `NX`, `XX`, `GET`), `SETEX`, `PSETEX`, `SETNX`, `MGET`, `MSET`, `MSETNX`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`, `APPEND`, `STRLEN`, `GETDEL`, `GETSET`
-- **Keyspace & TTL:** `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST`, `RENAME`, `RENAMENX`, `KEYS`, `SCAN`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`
-- **Connection & Server:** `PING`, `ECHO`, `AUTH`, `INFO`, `COMMAND`, `CLIENT` (`SETNAME`, `GETNAME`, `SETINFO`, `ID`, `PING`), `CONFIG` (`GET`), `TIME`, `SELECT`, `QUIT`, `BGREWRITEAOF`
+- [`src/db.rain`](src/db.rain): Encapsulated `linear struct Db` composing `HashStore`, `ListStore`, `SetStore`, `ZSetStore`, unified `key_types`, shared `expires`, `WRONGTYPE` dispatch, `RENAME`, `FLUSHDB`, active TTL sweep, and canonical 5-type `BGREWRITEAOF` snapshots.
+- [`src/rhash.rain`](src/rhash.rain): O(1) slab-indexed Redis Hashes (`HSET`, `HMSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HEXISTS`, `HLEN`, `HGETALL`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`).
+- [`src/rlist.rain`](src/rlist.rain): O(1) doubly-linked slab Redis Lists (`LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LREM`, `LTRIM`) + blocking pop core (`BLPOP`/`BRPOP`).
+- [`src/rset.rain`](src/rset.rain): O(1) slab-indexed Redis Sets (`SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SMEMBERS`, `SPOP`, `SUNION`, `SINTER`, `SDIFF`).
+- [`src/zset.rain`](src/zset.rain): Slab-indexed Sorted Sets with `Ord`-sorted `(score, member)` ordering (`ZADD` with `NX`/`XX`/`GT`/`LT`/`CH`, `ZREM`, `ZSCORE`, `ZCARD`, `ZINCRBY`, `ZRANK`, `ZREVRANK`, `ZRANGE`/`ZREVRANGE` with `WITHSCORES`, `ZRANGEBYSCORE`, `ZCOUNT`).
+- [`src/pubsub.rain`](src/pubsub.rain): Dedicated `Cown(PubSub)` supporting exact (`SUBSCRIBE`/`UNSUBSCRIBE`) and glob-pattern (`PSUBSCRIBE`/`PUNSUBSCRIBE`) subscriptions, `PUBLISH`, and `PUBSUB CHANNELS/NUMSUB/NUMPAT`.
+- [`src/resp.rain`](src/resp.rain) & [`src/glob.rain`](src/glob.rain): Zero-copy RESP2 + inline pipelined parser/encoder and Redis glob matcher.
+- [`src/store.rain`](src/store.rain), [`src/aof.rain`](src/aof.rain), [`src/server.rain`](src/server.rain): `Evented` M:N fiber TCP server, zero-alloc `buf_consume_front` receive framing, single-`when` pipelined batches & atomic `MULTI`/`EXEC`/`DISCARD`, zero-polling `when ... retry` indefinite `BLPOP`/`BRPOP`, group-commit AOF writer + atomic `BGREWRITEAOF`, and graceful `SIGTERM`/`SIGINT` drain.
+- [`src/sim_vopr.rain`](src/sim_vopr.rain): Deterministic `rain sim` VOPR harness verifying multi-type AOF durability, `BGREWRITEAOF`, `sim_crash_recover()`, `clock_tick()`, and TTL expiry under combined fault injection.
 
 ## Usage
 
@@ -48,9 +43,9 @@ CLI options:
 ## Verification
 
 ```bash
-rain format --check --forbid-comments
+rain format --check --forbid-comments src/
 RAIN_CHECK_LEAKS=1 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 rain test --sanitize
 RAIN_CHECK_LEAKS=1 UBSAN_OPTIONS=halt_on_error=1 rain sim --jobs 8 --seeds 200 --faults net,files,clock,oom,sched,crash --rate 15 --sanitize --json src/sim_vopr.rain
 ```
 
-See [`GAPS.md`](GAPS.md) for the prioritized list of Rain `0.9.0` compiler, stdlib, and CLI gaps discovered while building `drain`.
+See [`GAPS.md`](GAPS.md) for the Rain compiler/stdlib/CLI gaps surfaced across Milestones 1–2 (and which ones were fixed in Rain `0.9.1-dev` PR #23).

@@ -1,0 +1,367 @@
+module PubSub
+
+import std.Str
+import Types
+import Resp
+import Glob
+
+pub struct SubEntry {
+    client_id: Int,
+    target: Bytes,
+    is_pattern: Bool
+}
+
+pub linear struct PubSub {
+    next_id: Int,
+    subs: List(SubEntry),
+    inboxes: Map(Int, Bytes),
+    version: Int
+}
+
+pub fn make_pubsub() -> Result(PubSub, DrainError) {
+    let subs = try list_new(SubEntry, 16) else DrainError.Oom
+    match map_new(Int, Bytes, 16) {
+        ok(inboxes) => {
+            return ok(PubSub { next_id: 1, subs: subs, inboxes: inboxes, version: 0 })
+        }
+        err(_) => {
+            list_free(take subs)
+            return err(DrainError.Oom)
+        }
+    }
+}
+
+pub fn close_pubsub(ps: take PubSub) -> Unit {
+    let PubSub { next_id: _, subs: s, inboxes: m, version: _ } = ps
+    list_free(take s)
+    map_free(take m)
+}
+
+pub fn alloc_client_id(ps: inout PubSub) -> Int {
+    let id = ps.next_id
+    ps.next_id = ps.next_id +% 1
+    return id
+}
+
+pub fn client_sub_count(ps: read PubSub, cid: Int) -> Int {
+    let n = list_len(read ps.subs)
+    var cnt = 0
+    var i = 0
+    while i < n {
+        match list_get(read ps.subs, i) {
+            ok(se) => {
+                if se.client_id == cid {
+                    cnt = cnt +% 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    return cnt
+}
+
+fn has_sub[r](ps: read PubSub, cid: Int, target: Slice(r), is_pattern: Bool) -> Bool {
+    let n = list_len(read ps.subs)
+    var i = 0
+    while i < n {
+        match list_get(read ps.subs, i) {
+            ok(se) => {
+                if se.client_id == cid and se.is_pattern == is_pattern and slice_eq_bytes(target, read se.target) {
+                    return true
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    return false
+}
+
+pub fn subscribe[r](
+    ps: inout PubSub,
+    cid: Int,
+    target: Slice(r),
+    is_pattern: Bool
+) -> Result(Int, DrainError) {
+    if not has_sub(read ps, cid, target, is_pattern) {
+        let tb = try bytes_from_slice(target) else DrainError.Oom
+        _ = try list_push(inout ps.subs, SubEntry { client_id: cid, target: tb, is_pattern: is_pattern }) else DrainError.Oom
+    }
+    return ok(client_sub_count(read ps, cid))
+}
+
+pub fn unsubscribe[r](
+    ps: inout PubSub,
+    cid: Int,
+    target: Slice(r),
+    is_pattern: Bool
+) -> Result(Int, DrainError) {
+    var i = 0
+    while i < list_len(read ps.subs) {
+        let se = try list_get(read ps.subs, i) else DrainError.Oom
+        if se.client_id == cid and se.is_pattern == is_pattern and slice_eq_bytes(target, read se.target) {
+            let last = list_len(read ps.subs) -% 1
+            if i < last {
+                try list_swap(inout ps.subs, i, last) else DrainError.Oom
+            }
+            _ = try list_pop(inout ps.subs) else DrainError.Oom
+        } else {
+            i = i +% 1
+        }
+    }
+    return ok(client_sub_count(read ps, cid))
+}
+
+pub fn unsubscribe_all(
+    ps: inout PubSub,
+    cid: Int,
+    is_pattern: Bool,
+    out: inout ByteBuf
+) -> Result(Int, DrainError) {
+    var kind_sl = str_slice("unsubscribe")
+    if is_pattern {
+        kind_sl = str_slice("punsubscribe")
+    }
+    with var removed = try list_new(Bytes, 8) else DrainError.Oom {
+        var i = 0
+        while i < list_len(read ps.subs) {
+            let se = try list_get(read ps.subs, i) else DrainError.Oom
+            if se.client_id == cid and se.is_pattern == is_pattern {
+                let tc = try bytes_clone(read se.target) else DrainError.Oom
+                _ = try list_push(inout removed, tc) else DrainError.Oom
+                let last = list_len(read ps.subs) -% 1
+                if i < last {
+                    try list_swap(inout ps.subs, i, last) else DrainError.Oom
+                }
+                _ = try list_pop(inout ps.subs) else DrainError.Oom
+            } else {
+                i = i +% 1
+            }
+        }
+        let rn = list_len(read removed)
+        let rem_base = client_sub_count(read ps, cid)
+        if rn == 0 {
+            try Resp.write_array_header(inout out, 3)
+            try Resp.write_bulk_slice(inout out, kind_sl)
+            try Resp.write_null(inout out)
+            try Resp.write_int(inout out, rem_base)
+        } else {
+            var j = 0
+            while j < rn {
+                let t = try list_get(read removed, j) else DrainError.Oom
+                let left = rem_base +% (rn -% 1 -% j)
+                try Resp.write_array_header(inout out, 3)
+                try Resp.write_bulk_slice(inout out, kind_sl)
+                try Resp.write_bulk_bytes(inout out, read t)
+                try Resp.write_int(inout out, left)
+                j = j +% 1
+            }
+        }
+    } close list_free(take removed)
+    return ok(client_sub_count(read ps, cid))
+}
+
+pub fn remove_client(ps: inout PubSub, cid: Int) -> Result(Unit, DrainError) {
+    var i = 0
+    while i < list_len(read ps.subs) {
+        let se = try list_get(read ps.subs, i) else DrainError.Oom
+        if se.client_id == cid {
+            let last = list_len(read ps.subs) -% 1
+            if i < last {
+                try list_swap(inout ps.subs, i, last) else DrainError.Oom
+            }
+            _ = try list_pop(inout ps.subs) else DrainError.Oom
+        } else {
+            i = i +% 1
+        }
+    }
+    _ = map_remove(inout ps.inboxes, cid)
+    return ok(())
+}
+
+fn append_inbox[r](ps: inout PubSub, cid: Int, frame: Slice(r)) -> Result(Unit, DrainError) {
+    with var buf = try buf_new(slice_len(frame) +% 64) else DrainError.Oom {
+        match map_get(read ps.inboxes, cid) {
+            ok(prev) => {
+                try buf_append_bytes(inout buf, read prev) else DrainError.Oom
+            }
+            err(_) => {
+            }
+        }
+        try buf_append_slice(inout buf, frame) else DrainError.Oom
+        let sl = try buf_slice(read buf, 0, buf_len(read buf)) else DrainError.Oom
+        let nb = try bytes_from_slice(sl) else DrainError.Oom
+        _ = try map_put(inout ps.inboxes, cid, read nb) else DrainError.Oom
+    } close buf_free(take buf)
+    return ok(())
+}
+
+fn target_matches_channel[r](target: read Bytes, ch: Slice(r)) -> Bool {
+    match bytes_slice(read target, 0, bytes_len(read target)) {
+        ok(tsl) => {
+            return Glob.matches(tsl, ch)
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+pub fn publish[r1, r2](
+    ps: inout PubSub,
+    channel: Slice(r1),
+    payload: Slice(r2)
+) -> Result(Int, DrainError) {
+    let n = list_len(read ps.subs)
+    var delivered = 0
+    var i = 0
+    while i < n {
+        let se = try list_get(read ps.subs, i) else DrainError.Oom
+        if not se.is_pattern {
+            if slice_eq_bytes(channel, read se.target) {
+                with var fb = try buf_new(64) else DrainError.Oom {
+                    try Resp.write_array_header(inout fb, 3)
+                    try Resp.write_bulk_slice(inout fb, str_slice("message"))
+                    try Resp.write_bulk_slice(inout fb, channel)
+                    try Resp.write_bulk_slice(inout fb, payload)
+                    let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+                    try append_inbox(inout ps, se.client_id, fsl)
+                } close buf_free(take fb)
+                delivered = delivered +% 1
+            }
+        } else {
+            if target_matches_channel(read se.target, channel) {
+                with var fb = try buf_new(64) else DrainError.Oom {
+                    try Resp.write_array_header(inout fb, 4)
+                    try Resp.write_bulk_slice(inout fb, str_slice("pmessage"))
+                    try Resp.write_bulk_bytes(inout fb, read se.target)
+                    try Resp.write_bulk_slice(inout fb, channel)
+                    try Resp.write_bulk_slice(inout fb, payload)
+                    let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+                    try append_inbox(inout ps, se.client_id, fsl)
+                } close buf_free(take fb)
+                delivered = delivered +% 1
+            }
+        }
+        i = i +% 1
+    }
+    if delivered > 0 {
+        ps.version = ps.version +% 1
+    }
+    return ok(delivered)
+}
+
+pub fn drain_inbox(ps: inout PubSub, cid: Int) -> Result(Bytes, DrainError) {
+    match map_remove(inout ps.inboxes, cid) {
+        ok(b) => {
+            return ok(b)
+        }
+        err(_) => {
+            return ok("")
+        }
+    }
+}
+
+pub fn cmd_pubsub_info[r](
+    ps: read PubSub,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 2 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'pubsub' command"))
+    }
+    let sub = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    if Str.eq_ci(sub, str_slice("CHANNELS")) {
+        var has_pat = argc >= 3
+        with var chans = try list_new(Bytes, 8) else DrainError.Oom {
+            with var seen = try set_new(Bytes, 8) else DrainError.Oom {
+                let n = list_len(read ps.subs)
+                var i = 0
+                while i < n {
+                    let se = try list_get(read ps.subs, i) else DrainError.Oom
+                    if not se.is_pattern {
+                        var ok_match = true
+                        if has_pat {
+                            let pat = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+                            let tsl = try bytes_slice(read se.target, 0, bytes_len(read se.target)) else DrainError.Oom
+                            ok_match = Glob.matches(pat, tsl)
+                        }
+                        if ok_match and (try set_add(inout seen, read se.target) else DrainError.Oom) {
+                            let tc = try bytes_clone(read se.target) else DrainError.Oom
+                            _ = try list_push(inout chans, tc) else DrainError.Oom
+                        }
+                    }
+                    i = i +% 1
+                }
+            } close set_free(take seen)
+            let cn = list_len(read chans)
+            try Resp.write_array_header(inout out, cn)
+            var j = 0
+            while j < cn {
+                let c = try list_get(read chans, j) else DrainError.Oom
+                try Resp.write_bulk_bytes(inout out, read c)
+                j = j +% 1
+            }
+        } close list_free(take chans)
+        return ok(())
+    }
+    if Str.eq_ci(sub, str_slice("NUMPAT")) {
+        var cnt = 0
+        let n = list_len(read ps.subs)
+        var i = 0
+        while i < n {
+            let se = try list_get(read ps.subs, i) else DrainError.Oom
+            if se.is_pattern {
+                cnt = cnt +% 1
+            }
+            i = i +% 1
+        }
+        return Resp.write_int(inout out, cnt)
+    }
+    if Str.eq_ci(sub, str_slice("NUMSUB")) {
+        let pairs = argc -% 2
+        try Resp.write_array_header(inout out, pairs *% 2)
+        var ci = 2
+        while ci < argc {
+            let ch = try Resp.arg_slice(raw, try list_get(read args, ci) else DrainError.Oom)
+            var cnt = 0
+            let n = list_len(read ps.subs)
+            var i = 0
+            while i < n {
+                let se = try list_get(read ps.subs, i) else DrainError.Oom
+                if not se.is_pattern and slice_eq_bytes(ch, read se.target) {
+                    cnt = cnt +% 1
+                }
+                i = i +% 1
+            }
+            try Resp.write_bulk_slice(inout out, ch)
+            try Resp.write_int(inout out, cnt)
+            ci = ci +% 1
+        }
+        return ok(())
+    }
+    return Resp.write_err(inout out, str_slice("ERR unknown PUBSUB subcommand"))
+}
+
+test "pubsub delivers exact and glob-pattern messages to subscriber inboxes" {
+    with var ps = try make_pubsub() else 1 {
+        let c1 = alloc_client_id(inout ps)
+        let c2 = alloc_client_id(inout ps)
+        expect_eq(try subscribe(inout ps, c1, str_slice("news"), false) else 2, 1)
+        expect_eq(try subscribe(inout ps, c2, str_slice("news.*"), true) else 3, 1)
+        expect_eq(try publish(inout ps, str_slice("news"), str_slice("hi")) else 4, 1)
+        expect_eq(try publish(inout ps, str_slice("news.tech"), str_slice("rain")) else 5, 1)
+        let m1 = try drain_inbox(inout ps, c1) else 6
+        expect(bytes_len(read m1) > 0)
+        let m2 = try drain_inbox(inout ps, c2) else 7
+        expect(bytes_len(read m2) > 0)
+        try remove_client(inout ps, c1) else 8
+        try remove_client(inout ps, c2) else 9
+        expect_eq(try publish(inout ps, str_slice("news"), str_slice("gone")) else 10, 0)
+    } close close_pubsub(take ps)
+}

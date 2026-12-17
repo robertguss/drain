@@ -1,5 +1,6 @@
 module Resp
 
+import std.Str
 import Types
 
 pub value struct ArgSpan {
@@ -210,6 +211,95 @@ pub fn write_int(out: inout ByteBuf, n: Int) -> Result(Unit, DrainError) {
 
 pub fn write_null(out: inout ByteBuf) -> Result(Unit, DrainError) {
     try buf_append_bytes(inout out, "$-1\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_null_array(out: inout ByteBuf) -> Result(Unit, DrainError) {
+    try buf_append_bytes(inout out, "*-1\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_wrongtype(out: inout ByteBuf) -> Result(Unit, DrainError) {
+    try buf_append_bytes(
+        inout out,
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+    ) else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_queued(out: inout ByteBuf) -> Result(Unit, DrainError) {
+    try buf_append_bytes(inout out, "+QUEUED\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn encode_raw_cmd[r](
+    out: inout ByteBuf,
+    raw: Slice(r),
+    args: read List(ArgSpan)
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    try write_array_header(inout out, argc)
+    var i = 0
+    while i < argc {
+        let sp = try list_get(read args, i) else DrainError.Oom
+        let sl = try arg_slice(raw, sp)
+        try write_bulk_slice(inout out, sl)
+        i = i + 1
+    }
+    return ok(())
+}
+
+pub fn encode_pair[r1, r2](k: Slice(r1), f: Slice(r2)) -> Result(Bytes, DrainError) {
+    let kl = slice_len(k)
+    let fl = slice_len(f)
+    with var b = try buf_new(kl +% fl +% 4) else DrainError.Oom {
+        let b0 = (kl >> 24) & 255
+        let b1 = (kl >> 16) & 255
+        let b2 = (kl >> 8) & 255
+        let b3 = kl & 255
+        try buf_push_byte(inout b, b0) else DrainError.Oom
+        try buf_push_byte(inout b, b1) else DrainError.Oom
+        try buf_push_byte(inout b, b2) else DrainError.Oom
+        try buf_push_byte(inout b, b3) else DrainError.Oom
+        try buf_append_slice(inout b, k) else DrainError.Oom
+        try buf_append_slice(inout b, f) else DrainError.Oom
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DrainError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DrainError.Oom)
+    } close buf_free(take b)
+}
+
+pub fn encode_pair_bytes[r2](k: read Bytes, f: Slice(r2)) -> Result(Bytes, DrainError) {
+    let ksl = try bytes_slice(read k, 0, bytes_len(read k)) else DrainError.Oom
+    return encode_pair(ksl, f)
+}
+
+pub fn format_float_trim(val: Float64, out: inout ByteBuf) -> Result(Unit, DrainError) {
+    with var fb = try buf_new(48) else DrainError.Oom {
+        try buf_append_float(inout fb, val) else DrainError.Oom
+        let flen = buf_len(read fb)
+        let fsl = try buf_slice(read fb, 0, flen) else DrainError.Oom
+        var end = flen
+        if is_ok(Str.find_byte(fsl, '.', 0)) and not is_ok(Str.find_byte(fsl, 'e', 0)) and not is_ok(Str.find_byte(fsl, 'E', 0)) {
+            while end > 1 and end <= flen {
+                let ch = try slice_byte_at(fsl, end - 1) else DrainError.Oom
+                if ch == '0' {
+                    end = end - 1
+                } else {
+                    break
+                }
+            }
+            if end > 1 and end <= flen {
+                let last = try slice_byte_at(fsl, end - 1) else DrainError.Oom
+                if last == '.' {
+                    end = end - 1
+                }
+            }
+        }
+        if end < 0 or end > slice_len(fsl) {
+            return err(DrainError.Oom)
+        }
+        try buf_append_slice(inout out, fsl[0 .. end]) else DrainError.Oom
+    } close buf_free(take fb)
     return ok(())
 }
 

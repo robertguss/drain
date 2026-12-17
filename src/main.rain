@@ -6,7 +6,7 @@ import Types
 import Server
 
 fn print_usage() -> Unit with Stdio {
-    _ = stdio_write("drain 0.1.0 - Redis-compatible RESP2 server written in Rain 0.9.0")
+    _ = stdio_write("drain 0.2.0 - Redis-compatible RESP2 server written in Rain 0.9.1-dev")
     _ = stdio_write("")
     _ = stdio_write("usage: drain [options]")
     _ = stdio_write("options:")
@@ -73,13 +73,13 @@ fn parse_config() -> Result(ServerConfig, DrainError) with Env, Stdio {
                 return err(DrainError.BadArgs)
             }
             let requirepass = try opt_or_default(read argv, read opts, "--requirepass", "")
-            return ok(ServerConfig { host: host, port: port, aof_path: aof_path, fsync: fsync, requirepass: requirepass, read_timeout_ms: 250 })
+            return ok(ServerConfig { host: host, port: port, aof_path: aof_path, fsync_mode: fsync, requirepass: requirepass })
         } close list_free(take opts)
     } close list_free(take argv)
 }
 
 fn run_main() -> Result(Int, DrainError) with Net, Files, Clock, Env, Stdio, Signal {
-    var cfg = ServerConfig { host: "127.0.0.1", port: 6379, aof_path: "", fsync: FsyncMode.EverySec, requirepass: "", read_timeout_ms: 250 }
+    var cfg = ServerConfig { host: "127.0.0.1", port: 6379, aof_path: "", fsync_mode: FsyncMode.EverySec, requirepass: "" }
     match parse_config() {
         ok(c) => {
             cfg = c
@@ -131,7 +131,7 @@ fn run_main() -> Result(Int, DrainError) with Net, Files, Clock, Env, Stdio, Sig
                         }
                     }
                 }
-                let res = Server.run_server_with_port(read cfg, port_c, stop_c)
+                let res = Server.run_server_with_port(read cfg, port_c, stop_c, true)
                 when (inout port_c) {
                     if port_c == 0 {
                         port_c = -1

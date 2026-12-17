@@ -1,0 +1,539 @@
+module Db
+
+import Types
+import Resp
+import RHash
+import RList
+import RSet
+import ZSet
+
+pub linear struct Db {
+    key_types: Map(Bytes, Int),
+    expires: Map(Bytes, Int),
+    strings: Map(Bytes, Bytes),
+    hashes: HashStore,
+    lists: ListStore,
+    sets: SetStore,
+    zsets: ZSetStore,
+    list_version: Int
+}
+
+fn make_db_tail(
+    kt: take Map(Bytes, Int),
+    ex: take Map(Bytes, Int),
+    st: take Map(Bytes, Bytes),
+    hs: take HashStore,
+    ls: take ListStore
+) -> Result(Db, DrainError) {
+    match RSet.make() {
+        ok(ss) => {
+            match ZSet.make() {
+                ok(zs) => {
+                    return ok(Db { key_types: kt, expires: ex, strings: st, hashes: hs, lists: ls, sets: ss, zsets: zs, list_version: 0 })
+                }
+                err(e) => {
+                    map_free(take kt)
+                    map_free(take ex)
+                    map_free(take st)
+                    RHash.free_store(take hs)
+                    RList.free_store(take ls)
+                    RSet.free_store(take ss)
+                    return err(e)
+                }
+            }
+        }
+        err(e) => {
+            map_free(take kt)
+            map_free(take ex)
+            map_free(take st)
+            RHash.free_store(take hs)
+            RList.free_store(take ls)
+            return err(e)
+        }
+    }
+}
+
+pub fn make_db() -> Result(Db, DrainError) {
+    let kt = try map_new(Bytes, Int, 64) else DrainError.Oom
+    match map_new(Bytes, Int, 32) {
+        ok(ex) => {
+            match map_new(Bytes, Bytes, 64) {
+                ok(st) => {
+                    match RHash.make() {
+                        ok(hs) => {
+                            match RList.make() {
+                                ok(ls) => {
+                                    return make_db_tail(take kt, take ex, take st, take hs, take ls)
+                                }
+                                err(e) => {
+                                    map_free(take kt)
+                                    map_free(take ex)
+                                    map_free(take st)
+                                    RHash.free_store(take hs)
+                                    return err(e)
+                                }
+                            }
+                        }
+                        err(e) => {
+                            map_free(take kt)
+                            map_free(take ex)
+                            map_free(take st)
+                            return err(e)
+                        }
+                    }
+                }
+                err(_) => {
+                    map_free(take kt)
+                    map_free(take ex)
+                    return err(DrainError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            map_free(take kt)
+            return err(DrainError.Oom)
+        }
+    }
+}
+
+pub fn close_db(db: take Db) -> Unit {
+    let Db { key_types: kt, expires: ex, strings: st, hashes: hs, lists: ls, sets: ss, zsets: zs, list_version: _ } = db
+    map_free(take kt)
+    map_free(take ex)
+    map_free(take st)
+    RHash.free_store(take hs)
+    RList.free_store(take ls)
+    RSet.free_store(take ss)
+    ZSet.free_store(take zs)
+}
+
+pub fn key_count(db: read Db) -> Int {
+    return map_len(read db.key_types)
+}
+
+pub fn expire_count(db: read Db) -> Int {
+    return map_len(read db.expires)
+}
+
+pub fn has_key[r](db: read Db, ksl: Slice(r)) -> Bool {
+    return map_has_slice(read db.key_types, ksl)
+}
+
+pub fn has_key_of_type[r](db: read Db, ksl: Slice(r), want: Int) -> Bool {
+    match map_get_slice(read db.key_types, ksl) {
+        ok(kt) => {
+            return kt == want
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+pub fn all_keys(db: read Db) -> Result(List(Bytes), DrainError) {
+    return map_err(map_keys(read db.key_types), |_| => DrainError.Oom)
+}
+
+pub fn get_string_view[r, rk](db: read[r] Db, ksl: Slice(rk)) -> Result(Slice(r), Int) {
+    return map_get_view(read db.strings, ksl)
+}
+
+pub fn get_string_copy[rk](db: read Db, ksl: Slice(rk)) -> Result(Bytes, Int) {
+    return map_get_slice(read db.strings, ksl)
+}
+
+pub fn set_string_raw(db: inout Db, key: read Bytes, val: read Bytes) -> Result(Unit, DrainError) {
+    let ksl = try bytes_slice(read key, 0, bytes_len(read key)) else DrainError.Oom
+    match map_get_slice(read db.key_types, ksl) {
+        ok(kt) => {
+            if kt != KEY_STRING {
+                _ = try del_key_bytes(inout db, read key)
+            }
+        }
+        err(_) => {
+        }
+    }
+    _ = try map_put(inout db.strings, read key, read val) else DrainError.Oom
+    _ = try map_put(inout db.key_types, read key, KEY_STRING) else DrainError.Oom
+    return ok(())
+}
+
+pub fn get_expire_slice[rk](db: read Db, ksl: Slice(rk)) -> Result(Int, Int) {
+    return map_get_slice(read db.expires, ksl)
+}
+
+pub fn get_expire_bytes(db: read Db, key: read Bytes) -> Result(Int, Int) {
+    return map_get(read db.expires, read key)
+}
+
+pub fn set_expire(db: inout Db, key: read Bytes, exp_ms: Int) -> Result(Unit, DrainError) {
+    _ = try map_put(inout db.expires, read key, exp_ms) else DrainError.Oom
+    return ok(())
+}
+
+pub fn remove_expire(db: inout Db, key: read Bytes) -> Bool {
+    return is_ok(map_remove(inout db.expires, read key))
+}
+
+pub fn del_key_bytes(db: inout Db, key: read Bytes) -> Result(Bool, DrainError) {
+    _ = map_remove(inout db.expires, read key)
+    match map_remove(inout db.key_types, read key) {
+        ok(kt) => {
+            if kt == KEY_STRING {
+                _ = map_remove(inout db.strings, read key)
+            } else if kt == KEY_HASH {
+                try RHash.del_key(inout db.hashes, read key)
+            } else if kt == KEY_LIST {
+                try RList.del_key(inout db.lists, read key)
+            } else if kt == KEY_SET {
+                try RSet.del_key(inout db.sets, read key)
+            } else if kt == KEY_ZSET {
+                try ZSet.del_key(inout db.zsets, read key)
+            }
+            return ok(true)
+        }
+        err(_) => {
+            return ok(false)
+        }
+    }
+}
+
+pub fn del_key_slice[r](db: inout Db, ksl: Slice(r)) -> Result(Bool, DrainError) {
+    if not map_has_slice(read db.key_types, ksl) {
+        return ok(false)
+    }
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    return del_key_bytes(inout db, read kb)
+}
+
+pub fn key_type_live[r](db: inout Db, ksl: Slice(r), now_ms: Int) -> Result(Int, DrainError) {
+    match map_get_slice(read db.expires, ksl) {
+        ok(exp_ms) => {
+            if now_ms >= exp_ms {
+                _ = try del_key_slice(inout db, ksl)
+                return ok(KEY_NONE)
+            }
+        }
+        err(_) => {
+        }
+    }
+    match map_get_slice(read db.key_types, ksl) {
+        ok(kt) => {
+            return ok(kt)
+        }
+        err(_) => {
+            return ok(KEY_NONE)
+        }
+    }
+}
+
+pub fn key_type_name(kt: Int) -> Slice(static) {
+    if kt == KEY_STRING {
+        return str_slice("string")
+    }
+    if kt == KEY_HASH {
+        return str_slice("hash")
+    }
+    if kt == KEY_LIST {
+        return str_slice("list")
+    }
+    if kt == KEY_SET {
+        return str_slice("set")
+    }
+    if kt == KEY_ZSET {
+        return str_slice("zset")
+    }
+    return str_slice("none")
+}
+
+pub fn key_type_peek[r](db: read Db, ksl: Slice(r), now_ms: Int) -> Int {
+    match map_get_slice(read db.expires, ksl) {
+        ok(exp_ms) => {
+            if now_ms >= exp_ms {
+                return KEY_NONE
+            }
+        }
+        err(_) => {
+        }
+    }
+    match map_get_slice(read db.key_types, ksl) {
+        ok(kt) => {
+            return kt
+        }
+        err(_) => {
+            return KEY_NONE
+        }
+    }
+}
+
+pub fn pop_list_one(
+    db: inout Db,
+    key: read Bytes,
+    from_left: Bool,
+    now_ms: Int
+) -> Result(Bytes, DrainError) {
+    let ksl = try bytes_slice(read key, 0, bytes_len(read key)) else DrainError.Oom
+    let kt = try key_type_live(inout db, ksl, now_ms)
+    if kt == KEY_NONE {
+        return err(DrainError.Incomplete)
+    }
+    if kt != KEY_LIST {
+        return err(DrainError.Protocol)
+    }
+    let val = try RList.pop_one_bytes(inout db.lists, read key, from_left)
+    if not RList.has_key(read db.lists, ksl) {
+        _ = map_remove(inout db.key_types, read key)
+        _ = map_remove(inout db.expires, read key)
+    }
+    return ok(val)
+}
+
+fn sync_key_presence[r](db: inout Db, ksl: Slice(r), kt: Int, present: Bool) -> Result(Unit, DrainError) {
+    if present {
+        if not map_has_slice(read db.key_types, ksl) {
+            let kb = try bytes_from_slice(ksl) else DrainError.Oom
+            _ = try map_put(inout db.key_types, read kb, kt) else DrainError.Oom
+        }
+    } else if map_has_slice(read db.key_types, ksl) {
+        let kb = try bytes_from_slice(ksl) else DrainError.Oom
+        _ = map_remove(inout db.key_types, read kb)
+        _ = map_remove(inout db.expires, read kb)
+    }
+    return ok(())
+}
+
+pub fn exec_data_cmd[r](
+    db: inout Db,
+    cmd: Slice(r),
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    now_ms: Int,
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Bool, DrainError) {
+    let argc = list_len(read args)
+    if RHash.is_hash_cmd(cmd) {
+        if argc < 2 {
+            _ = try RHash.dispatch(inout db.hashes, cmd, raw, read args, inout out, inout aof, aof_en)
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        let kt = try key_type_live(inout db, ksl, now_ms)
+        if kt != KEY_NONE and kt != KEY_HASH {
+            try Resp.write_wrongtype(inout out)
+            return ok(true)
+        }
+        _ = try RHash.dispatch(inout db.hashes, cmd, raw, read args, inout out, inout aof, aof_en)
+        try sync_key_presence(inout db, ksl, KEY_HASH, RHash.has_key(read db.hashes, ksl))
+        return ok(true)
+    }
+    if RList.is_list_cmd(cmd) {
+        if argc < 2 {
+            _ = try RList.dispatch(inout db.lists, cmd, raw, read args, inout out, inout aof, aof_en)
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        let kt = try key_type_live(inout db, ksl, now_ms)
+        if kt != KEY_NONE and kt != KEY_LIST {
+            try Resp.write_wrongtype(inout out)
+            return ok(true)
+        }
+        _ = try RList.dispatch(inout db.lists, cmd, raw, read args, inout out, inout aof, aof_en)
+        try sync_key_presence(inout db, ksl, KEY_LIST, RList.has_key(read db.lists, ksl))
+        db.list_version = db.list_version +% 1
+        return ok(true)
+    }
+    if RSet.is_set_cmd(cmd) {
+        if argc < 2 {
+            _ = try RSet.dispatch(inout db.sets, cmd, raw, read args, inout out, inout aof, aof_en)
+            return ok(true)
+        }
+        if RSet.is_multi_key_set_cmd(cmd) {
+            var i = 1
+            while i < argc {
+                let ksl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+                let kt = try key_type_live(inout db, ksl, now_ms)
+                if kt != KEY_NONE and kt != KEY_SET {
+                    try Resp.write_wrongtype(inout out)
+                    return ok(true)
+                }
+                i = i +% 1
+            }
+            _ = try RSet.dispatch(inout db.sets, cmd, raw, read args, inout out, inout aof, aof_en)
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        let kt = try key_type_live(inout db, ksl, now_ms)
+        if kt != KEY_NONE and kt != KEY_SET {
+            try Resp.write_wrongtype(inout out)
+            return ok(true)
+        }
+        _ = try RSet.dispatch(inout db.sets, cmd, raw, read args, inout out, inout aof, aof_en)
+        try sync_key_presence(inout db, ksl, KEY_SET, RSet.has_key(read db.sets, ksl))
+        return ok(true)
+    }
+    if ZSet.is_zset_cmd(cmd) {
+        if argc < 2 {
+            _ = try ZSet.dispatch(inout db.zsets, cmd, raw, read args, inout out, inout aof, aof_en)
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        let kt = try key_type_live(inout db, ksl, now_ms)
+        if kt != KEY_NONE and kt != KEY_ZSET {
+            try Resp.write_wrongtype(inout out)
+            return ok(true)
+        }
+        _ = try ZSet.dispatch(inout db.zsets, cmd, raw, read args, inout out, inout aof, aof_en)
+        try sync_key_presence(inout db, ksl, KEY_ZSET, ZSet.has_key(read db.zsets, ksl))
+        return ok(true)
+    }
+    return ok(false)
+}
+
+pub fn rename_key(
+    db: inout Db,
+    old_k: read Bytes,
+    new_k: read Bytes,
+    now_ms: Int
+) -> Result(Bool, DrainError) {
+    let old_sl = try bytes_slice(read old_k, 0, bytes_len(read old_k)) else DrainError.Oom
+    let kt = try key_type_live(inout db, old_sl, now_ms)
+    if kt == KEY_NONE {
+        return ok(false)
+    }
+    if bytes_eq(read old_k, read new_k) {
+        return ok(true)
+    }
+    _ = try del_key_bytes(inout db, read new_k)
+    var has_exp = false
+    var exp_ms = 0
+    match map_remove(inout db.expires, read old_k) {
+        ok(em) => {
+            has_exp = true
+            exp_ms = em
+        }
+        err(_) => {
+        }
+    }
+    _ = map_remove(inout db.key_types, read old_k)
+    _ = try map_put(inout db.key_types, read new_k, kt) else DrainError.Oom
+    if has_exp {
+        _ = try map_put(inout db.expires, read new_k, exp_ms) else DrainError.Oom
+    }
+    if kt == KEY_STRING {
+        match map_remove(inout db.strings, read old_k) {
+            ok(v) => {
+                _ = try map_put(inout db.strings, read new_k, read v) else DrainError.Oom
+            }
+            err(_) => {
+            }
+        }
+    } else if kt == KEY_HASH {
+        try RHash.rename_key(inout db.hashes, read old_k, read new_k)
+    } else if kt == KEY_LIST {
+        try RList.rename_key(inout db.lists, read old_k, read new_k)
+        db.list_version = db.list_version +% 1
+    } else if kt == KEY_SET {
+        try RSet.rename_key(inout db.sets, read old_k, read new_k)
+    } else if kt == KEY_ZSET {
+        try ZSet.rename_key(inout db.zsets, read old_k, read new_k)
+    }
+    return ok(true)
+}
+
+pub fn flush_db(db: inout Db) -> Unit {
+    map_clear(inout db.key_types)
+    map_clear(inout db.expires)
+    map_clear(inout db.strings)
+    RHash.clear(inout db.hashes)
+    RList.clear(inout db.lists)
+    RSet.clear(inout db.sets)
+    ZSet.clear(inout db.zsets)
+}
+
+pub fn sweep_expired(db: inout Db, now_ms: Int) -> Result(Int, DrainError) {
+    if map_len(read db.expires) == 0 {
+        return ok(0)
+    }
+    var removed = 0
+    with var keys = try map_keys(read db.expires) else DrainError.Oom {
+        let n = list_len(read keys)
+        var i = 0
+        while i < n {
+            let k = try list_get(read keys, i) else DrainError.Oom
+            match map_get(read db.expires, read k) {
+                ok(exp_ms) => {
+                    if now_ms >= exp_ms {
+                        if try del_key_bytes(inout db, read k) {
+                            removed = removed +% 1
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            i = i + 1
+        }
+    } close list_free(take keys)
+    return ok(removed)
+}
+
+pub fn snapshot_aof(
+    db: read Db,
+    now_ms: Int,
+    out: inout ByteBuf
+) -> Result(Unit, DrainError) {
+    with var keys = try map_keys(read db.key_types) else DrainError.Oom {
+        let n = list_len(read keys)
+        var i = 0
+        while i < n {
+            let k = try list_get(read keys, i) else DrainError.Oom
+            var expired = false
+            var has_exp = false
+            var exp_ms = 0
+            match map_get(read db.expires, read k) {
+                ok(em) => {
+                    if now_ms >= em {
+                        expired = true
+                    } else {
+                        has_exp = true
+                        exp_ms = em
+                    }
+                }
+                err(_) => {
+                }
+            }
+            if not expired {
+                match map_get(read db.key_types, read k) {
+                    ok(kt) => {
+                        if kt == KEY_STRING {
+                            match map_get(read db.strings, read k) {
+                                ok(v) => {
+                                    try Resp.encode_cmd_3(inout out, str_slice("SET"), read k, read v)
+                                }
+                                err(_) => {
+                                }
+                            }
+                        } else if kt == KEY_HASH {
+                            try RHash.snapshot_key(read db.hashes, read k, inout out)
+                        } else if kt == KEY_LIST {
+                            try RList.snapshot_key(read db.lists, read k, inout out)
+                        } else if kt == KEY_SET {
+                            try RSet.snapshot_key(read db.sets, read k, inout out)
+                        } else if kt == KEY_ZSET {
+                            try ZSet.snapshot_key(read db.zsets, read k, inout out)
+                        }
+                        if has_exp {
+                            try Resp.encode_cmd_3_int(inout out, str_slice("PEXPIREAT"), read k, exp_ms)
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            i = i + 1
+        }
+    } close list_free(take keys)
+    return ok(())
+}

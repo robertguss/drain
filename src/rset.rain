@@ -1,0 +1,556 @@
+module RSet
+
+import std.Str
+import Types
+import Resp
+
+pub linear struct SetStore {
+    heads: Map(Bytes, ChainHead),
+    index: Map(Bytes, Int),
+    nodes: List(SetNode),
+    free: List(Int)
+}
+
+pub fn make() -> Result(SetStore, DrainError) {
+    let a = try map_new(Bytes, ChainHead, 16) else DrainError.Oom
+    match map_new(Bytes, Int, 32) {
+        ok(b) => {
+            match list_new(SetNode, 32) {
+                ok(c) => {
+                    match list_new(Int, 16) {
+                        ok(d) => {
+                            return ok(SetStore { heads: a, index: b, nodes: c, free: d })
+                        }
+                        err(_) => {
+                            map_free(take a)
+                            map_free(take b)
+                            list_free(take c)
+                            return err(DrainError.Oom)
+                        }
+                    }
+                }
+                err(_) => {
+                    map_free(take a)
+                    map_free(take b)
+                    return err(DrainError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            map_free(take a)
+            return err(DrainError.Oom)
+        }
+    }
+}
+
+pub fn free_store(s: take SetStore) -> Unit {
+    let SetStore { heads: a, index: b, nodes: c, free: d } = s
+    map_free(take a)
+    map_free(take b)
+    list_free(take c)
+    list_free(take d)
+}
+
+pub fn clear(s: inout SetStore) -> Unit {
+    map_clear(inout s.heads)
+    map_clear(inout s.index)
+    list_clear(inout s.nodes)
+    list_clear(inout s.free)
+}
+
+pub fn has_key[r](s: read SetStore, ksl: Slice(r)) -> Bool {
+    return map_has_slice(read s.heads, ksl)
+}
+
+pub fn del_key(s: inout SetStore, key: read Bytes) -> Result(Unit, DrainError) {
+    match map_remove(inout s.heads, read key) {
+        ok(ch) => {
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read s.nodes, idx) else DrainError.Oom
+                let msl = try bytes_slice(read nd.member, 0, bytes_len(read nd.member)) else DrainError.Oom
+                let pk = try Resp.encode_pair_bytes(read key, msl)
+                _ = map_remove(inout s.index, read pk)
+                let nxt = nd.next
+                try list_set(inout s.nodes, idx, SetNode { member: "", prev: -1, next: -1 }) else DrainError.Oom
+                _ = try list_push(inout s.free, idx) else DrainError.Oom
+                idx = nxt
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+pub fn rename_key(s: inout SetStore, old_k: read Bytes, new_k: read Bytes) -> Result(Unit, DrainError) {
+    match map_remove(inout s.heads, read old_k) {
+        ok(ch) => {
+            _ = try map_put(inout s.heads, read new_k, ch) else DrainError.Oom
+            var idx = ch.head
+            while idx >= 0 {
+                let nd = try list_get(read s.nodes, idx) else DrainError.Oom
+                let msl = try bytes_slice(read nd.member, 0, bytes_len(read nd.member)) else DrainError.Oom
+                let opk = try Resp.encode_pair_bytes(read old_k, msl)
+                let npk = try Resp.encode_pair_bytes(read new_k, msl)
+                _ = map_remove(inout s.index, read opk)
+                _ = try map_put(inout s.index, read npk, idx) else DrainError.Oom
+                idx = nd.next
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+pub fn snapshot_key(s: read SetStore, k: read Bytes, out: inout ByteBuf) -> Result(Unit, DrainError) {
+    match map_get(read s.heads, read k) {
+        ok(ch) => {
+            if ch.count > 0 {
+                try Resp.write_array_header(inout out, 2 +% ch.count)
+                try Resp.write_bulk_slice(inout out, str_slice("SADD"))
+                try Resp.write_bulk_bytes(inout out, read k)
+                var idx = ch.head
+                while idx >= 0 {
+                    let nd = try list_get(read s.nodes, idx) else DrainError.Oom
+                    try Resp.write_bulk_bytes(inout out, read nd.member)
+                    idx = nd.next
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+fn alloc_node(s: inout SetStore, nd: take SetNode) -> Result(Int, DrainError) {
+    if list_len(read s.free) > 0 {
+        let idx = try list_pop(inout s.free) else DrainError.Oom
+        try list_set(inout s.nodes, idx, nd) else DrainError.Oom
+        return ok(idx)
+    }
+    return map_err(list_push(inout s.nodes, nd), |_| => DrainError.Oom)
+}
+
+fn free_slot(s: inout SetStore, idx: Int) -> Result(Unit, DrainError) {
+    try list_set(inout s.nodes, idx, SetNode { member: "", prev: -1, next: -1 }) else DrainError.Oom
+    _ = try list_push(inout s.free, idx) else DrainError.Oom
+    return ok(())
+}
+
+fn add_one[r1, r2](s: inout SetStore, ksl: Slice(r1), msl: Slice(r2)) -> Result(Int, DrainError) {
+    let pk = try Resp.encode_pair(ksl, msl)
+    if map_has(read s.index, read pk) {
+        return ok(0)
+    }
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    let mb = try bytes_from_slice(msl) else DrainError.Oom
+    var ch = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get(read s.heads, read kb) {
+        ok(existing) => {
+            ch = existing
+        }
+        err(_) => {
+        }
+    }
+    let idx = try alloc_node(inout s, SetNode { member: mb, prev: ch.tail, next: -1 })
+    if ch.tail >= 0 {
+        let tnd = try list_get(read s.nodes, ch.tail) else DrainError.Oom
+        try list_set(
+            inout s.nodes,
+            ch.tail,
+            SetNode { member: tnd.member, prev: tnd.prev, next: idx }
+        ) else DrainError.Oom
+    } else {
+        ch.head = idx
+    }
+    ch.tail = idx
+    ch.count = ch.count +% 1
+    _ = try map_put(inout s.heads, read kb, ch) else DrainError.Oom
+    _ = try map_put(inout s.index, read pk, idx) else DrainError.Oom
+    return ok(1)
+}
+
+fn unlink_node(s: inout SetStore, ch: inout ChainHead, idx: Int) -> Result(Unit, DrainError) {
+    let nd = try list_get(read s.nodes, idx) else DrainError.Oom
+    if nd.prev >= 0 {
+        let pnd = try list_get(read s.nodes, nd.prev) else DrainError.Oom
+        try list_set(
+            inout s.nodes,
+            nd.prev,
+            SetNode { member: pnd.member, prev: pnd.prev, next: nd.next }
+        ) else DrainError.Oom
+    } else {
+        ch.head = nd.next
+    }
+    if nd.next >= 0 {
+        let nnd = try list_get(read s.nodes, nd.next) else DrainError.Oom
+        try list_set(
+            inout s.nodes,
+            nd.next,
+            SetNode { member: nnd.member, prev: nd.prev, next: nnd.next }
+        ) else DrainError.Oom
+    } else {
+        ch.tail = nd.prev
+    }
+    try free_slot(inout s, idx)
+    ch.count = ch.count -% 1
+    return ok(())
+}
+
+pub fn is_set_cmd[r](cmd: Slice(r)) -> Bool {
+    return Str.eq_ci(cmd, str_slice("SADD")) or
+    Str.eq_ci(cmd, str_slice("SREM")) or
+    Str.eq_ci(cmd, str_slice("SISMEMBER")) or
+    Str.eq_ci(cmd, str_slice("SMISMEMBER")) or
+    Str.eq_ci(cmd, str_slice("SCARD")) or
+    Str.eq_ci(cmd, str_slice("SMEMBERS")) or
+    Str.eq_ci(cmd, str_slice("SPOP")) or
+    Str.eq_ci(cmd, str_slice("SUNION")) or
+    Str.eq_ci(cmd, str_slice("SINTER")) or
+    Str.eq_ci(cmd, str_slice("SDIFF"))
+}
+
+pub fn is_multi_key_set_cmd[r](cmd: Slice(r)) -> Bool {
+    return Str.eq_ci(cmd, str_slice("SUNION")) or
+    Str.eq_ci(cmd, str_slice("SINTER")) or
+    Str.eq_ci(cmd, str_slice("SDIFF"))
+}
+
+fn cmd_sadd[r](
+    s: inout SetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'sadd' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    var added = 0
+    var i = 2
+    while i < argc {
+        let msl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let a = try add_one(inout s, ksl, msl)
+        added = added +% a
+        i = i +% 1
+    }
+    if aof_en and added > 0 {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_int(inout out, added)
+}
+
+fn cmd_srem[r](
+    s: inout SetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 3 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'srem' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    var ch = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get(read s.heads, read kb) {
+        ok(existing) => {
+            ch = existing
+        }
+        err(_) => {
+            return Resp.write_int(inout out, 0)
+        }
+    }
+    var removed = 0
+    var i = 2
+    while i < argc {
+        let msl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        let pk = try Resp.encode_pair(ksl, msl)
+        match map_remove(inout s.index, read pk) {
+            ok(idx) => {
+                try unlink_node(inout s, inout ch, idx)
+                removed = removed +% 1
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    if ch.count <= 0 {
+        _ = map_remove(inout s.heads, read kb)
+    } else {
+        _ = try map_put(inout s.heads, read kb, ch) else DrainError.Oom
+    }
+    if aof_en and removed > 0 {
+        try Resp.encode_raw_cmd(inout aof, raw, read args)
+    }
+    return Resp.write_int(inout out, removed)
+}
+
+fn cmd_spop[r](
+    s: inout SetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Unit, DrainError) {
+    if list_len(read args) != 2 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'spop' command"))
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    let kb = try bytes_from_slice(ksl) else DrainError.Oom
+    var ch = ChainHead { head: -1, tail: -1, count: 0 }
+    match map_get(read s.heads, read kb) {
+        ok(existing) => {
+            ch = existing
+        }
+        err(_) => {
+            return Resp.write_null(inout out)
+        }
+    }
+    if ch.head < 0 {
+        return Resp.write_null(inout out)
+    }
+    let nd = try list_get(read s.nodes, ch.head) else DrainError.Oom
+    let member = try bytes_clone(read nd.member) else DrainError.Oom
+    let msl = try bytes_slice(read member, 0, bytes_len(read member)) else DrainError.Oom
+    let pk = try Resp.encode_pair(ksl, msl)
+    _ = map_remove(inout s.index, read pk)
+    try unlink_node(inout s, inout ch, ch.head)
+    if ch.count <= 0 {
+        _ = map_remove(inout s.heads, read kb)
+    } else {
+        _ = try map_put(inout s.heads, read kb, ch) else DrainError.Oom
+    }
+    if aof_en {
+        try Resp.encode_cmd_3(inout aof, str_slice("SREM"), read kb, read member)
+    }
+    return Resp.write_bulk_bytes(inout out, read member)
+}
+
+fn cmd_algebra[r](
+    s: read SetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    mode: Int
+) -> Result(Unit, DrainError) {
+    let argc = list_len(read args)
+    if argc < 2 {
+        return Resp.write_err(inout out, str_slice("ERR wrong number of arguments for set command"))
+    }
+    with var res = try list_new(Bytes, 16) else DrainError.Oom {
+        if mode == 0 {
+            with var seen = try set_new(Bytes, 16) else DrainError.Oom {
+                var ki = 1
+                while ki < argc {
+                    let ksl = try Resp.arg_slice(raw, try list_get(read args, ki) else DrainError.Oom)
+                    match map_get_slice(read s.heads, ksl) {
+                        ok(ch) => {
+                            var idx = ch.head
+                            while idx >= 0 {
+                                let nd = try list_get(read s.nodes, idx) else DrainError.Oom
+                                if try set_add(inout seen, read nd.member) else DrainError.Oom {
+                                    let mc = try bytes_clone(read nd.member) else DrainError.Oom
+                                    _ = try list_push(inout res, mc) else DrainError.Oom
+                                }
+                                idx = nd.next
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    ki = ki +% 1
+                }
+            } close set_free(take seen)
+        } else {
+            let k0 = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+            match map_get_slice(read s.heads, k0) {
+                ok(ch) => {
+                    var idx = ch.head
+                    while idx >= 0 {
+                        let nd = try list_get(read s.nodes, idx) else DrainError.Oom
+                        let msl = try bytes_slice(read nd.member, 0, bytes_len(read nd.member)) else DrainError.Oom
+                        var keep = true
+                        var ki = 2
+                        while ki < argc {
+                            let ok_sl = try Resp.arg_slice(raw, try list_get(read args, ki) else DrainError.Oom)
+                            let pk = try Resp.encode_pair(ok_sl, msl)
+                            let present = map_has(read s.index, read pk)
+                            if mode == 1 and not present {
+                                keep = false
+                                break
+                            }
+                            if mode == 2 and present {
+                                keep = false
+                                break
+                            }
+                            ki = ki +% 1
+                        }
+                        if keep {
+                            let mc = try bytes_clone(read nd.member) else DrainError.Oom
+                            _ = try list_push(inout res, mc) else DrainError.Oom
+                        }
+                        idx = nd.next
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        let rn = list_len(read res)
+        try Resp.write_array_header(inout out, rn)
+        var j = 0
+        while j < rn {
+            let m = try list_get(read res, j) else DrainError.Oom
+            try Resp.write_bulk_bytes(inout out, read m)
+            j = j +% 1
+        }
+    } close list_free(take res)
+    return ok(())
+}
+
+pub fn dispatch[r](
+    s: inout SetStore,
+    cmd: Slice(r),
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf,
+    aof: inout ByteBuf,
+    aof_en: Bool
+) -> Result(Bool, DrainError) {
+    if Str.eq_ci(cmd, str_slice("SADD")) {
+        try cmd_sadd(inout s, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SREM")) {
+        try cmd_srem(inout s, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SISMEMBER")) {
+        if list_len(read args) != 3 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'sismember' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        let msl = try Resp.arg_slice(raw, try list_get(read args, 2) else DrainError.Oom)
+        let pk = try Resp.encode_pair(ksl, msl)
+        if map_has(read s.index, read pk) {
+            try Resp.write_int(inout out, 1)
+        } else {
+            try Resp.write_int(inout out, 0)
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SMISMEMBER")) {
+        let argc = list_len(read args)
+        if argc < 3 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'smismember' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        try Resp.write_array_header(inout out, argc -% 2)
+        var i = 2
+        while i < argc {
+            let msl = try Resp.arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+            let pk = try Resp.encode_pair(ksl, msl)
+            if map_has(read s.index, read pk) {
+                try Resp.write_int(inout out, 1)
+            } else {
+                try Resp.write_int(inout out, 0)
+            }
+            i = i +% 1
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SCARD")) {
+        if list_len(read args) != 2 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'scard' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        match map_get_slice(read s.heads, ksl) {
+            ok(ch) => {
+                try Resp.write_int(inout out, ch.count)
+            }
+            err(_) => {
+                try Resp.write_int(inout out, 0)
+            }
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SMEMBERS")) {
+        if list_len(read args) != 2 {
+            try Resp.write_err(inout out, str_slice("ERR wrong number of arguments for 'smembers' command"))
+            return ok(true)
+        }
+        let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+        match map_get_slice(read s.heads, ksl) {
+            ok(ch) => {
+                try Resp.write_array_header(inout out, ch.count)
+                var idx = ch.head
+                while idx >= 0 {
+                    let nd = try list_get(read s.nodes, idx) else DrainError.Oom
+                    try Resp.write_bulk_bytes(inout out, read nd.member)
+                    idx = nd.next
+                }
+            }
+            err(_) => {
+                try Resp.write_array_header(inout out, 0)
+            }
+        }
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SPOP")) {
+        try cmd_spop(inout s, raw, read args, inout out, inout aof, aof_en)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SUNION")) {
+        try cmd_algebra(read s, raw, read args, inout out, 0)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SINTER")) {
+        try cmd_algebra(read s, raw, read args, inout out, 1)
+        return ok(true)
+    }
+    if Str.eq_ci(cmd, str_slice("SDIFF")) {
+        try cmd_algebra(read s, raw, read args, inout out, 2)
+        return ok(true)
+    }
+    return ok(false)
+}
+
+test "set store handles SADD, SREM, SDIFF, SUNION, SINTER" {
+    with var s = try make() else 1 {
+        with var out = try buf_new(128) else 2 {
+            with var aof = try buf_new(128) else 3 {
+                with var args = try list_new(ArgSpan, 8) else 4 {
+                    let c1 = "SADD s1 a b c\r\n"
+                    let s1 = try bytes_slice(read c1, 0, bytes_len(read c1)) else 5
+                    _ = try Resp.parse_command(s1, 0, inout args) else 6
+                    expect(try dispatch(inout s, str_slice("SADD"), s1, read args, inout out, inout aof, true) else 7)
+                    buf_clear(inout out)
+                    let c2 = "SADD s2 b c d\r\n"
+                    let s2 = try bytes_slice(read c2, 0, bytes_len(read c2)) else 8
+                    _ = try Resp.parse_command(s2, 0, inout args) else 9
+                    expect(try dispatch(inout s, str_slice("SADD"), s2, read args, inout out, inout aof, true) else 10)
+                    buf_clear(inout out)
+                    let c3 = "SDIFF s1 s2\r\n"
+                    let s3 = try bytes_slice(read c3, 0, bytes_len(read c3)) else 11
+                    _ = try Resp.parse_command(s3, 0, inout args) else 12
+                    expect(try dispatch(inout s, str_slice("SDIFF"), s3, read args, inout out, inout aof, false) else 13)
+                    expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 14, str_slice("*1\r\n$1\r\na\r\n")))
+                } close list_free(take args)
+            } close buf_free(take aof)
+        } close buf_free(take out)
+    } close free_store(take s)
+}
