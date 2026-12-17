@@ -1,8 +1,8 @@
 # Rain Gaps Surfaced While Building `drain`
 
-Building `drain` Milestones 1–2 (7,423 LOC across 14 modules: concurrent `Evented` M:N fibers, `Cown`/`when` state, Strings, Hashes, Lists + `BLPOP`/`BRPOP`, Sets, ZSETs, `MULTI`/`EXEC`, Pub/Sub, group-commit AOF + `BGREWRITEAOF`, and 200-seed sanitized VOPR) surfaced concrete Rain compiler, runtime, and CLI gaps.
+Building `drain` Milestones 1–2 (7,411 LOC across 14 modules: concurrent `Evented` M:N fibers, `Cown`/`when` state, Strings, Hashes, Lists + `BLPOP`/`BRPOP`, Sets, ZSETs, `MULTI`/`EXEC`, Pub/Sub, group-commit AOF + `BGREWRITEAOF`, and 200-seed sanitized VOPR) surfaced concrete Rain compiler, runtime, and CLI gaps.
 
-## Resolved in Rain `0.9.1-dev` (PR #23)
+## Resolved in Rain `v0.9.1` (PR #23)
 
 1. **Struct-field `Map` / `Set` / `ByteBuf` / `Bytes` mutation (`R302`) — FIXED:** `map_put(inout db.strings, ...)`, `set_add(inout s.index, ...)`, `buf_append_slice(inout s.rx, ...)`, etc. now work cleanly on rooted struct-field paths while preserving root mutability (`R302`) and borrow locks (`R104`). Enabled encapsulating all 5 Redis data types inside `linear struct Db` and per-type `HashStore`/`ListStore`/`SetStore`/`ZSetStore`.
 2. **`map_get_view` on struct fields (`R101`) — FIXED:** `map_get_view(read db.strings, ksl)` now locks `db` for the view's lifetime.

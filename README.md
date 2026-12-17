@@ -1,12 +1,12 @@
 # drain
 
-A Redis Core-compatible, pipelined RESP2 server written from scratch in [Rain](https://github.com/robertguss/rain) (`0.9.1-dev`), with Strings, Hashes, Lists + `BLPOP`/`BRPOP`, Sets, Sorted Sets (ZSETs), `MULTI`/`EXEC`/`DISCARD`, Pub/Sub, group-commit AOF + `BGREWRITEAOF`, deterministic VOPR fault simulation (`rain sim`), and zero external C dependencies.
+A Redis Core-compatible, pipelined RESP2 server written from scratch in [Rain](https://github.com/robertguss/rain) (`v0.9.1`), with Strings, Hashes, Lists + `BLPOP`/`BRPOP`, Sets, Sorted Sets (ZSETs), `MULTI`/`EXEC`/`DISCARD`, Pub/Sub, group-commit AOF + `BGREWRITEAOF`, deterministic VOPR fault simulation (`rain sim`), and zero external C dependencies.
 
 ## Verified Milestone 2 Snapshot
 
 | Metric | Verified Result |
 | --- | --- |
-| Codebase | **7,423 LOC** across 14 zero-comment `.rain` modules (`rain format --check --forbid-comments src/`) |
+| Codebase | **7,411 LOC** across 14 zero-comment `.rain` modules (`rain format --check --forbid-comments src/`) |
 | Release binary size (`--release`) | **652 KB** (x86_64 Linux, zero external C deps) |
 | Idle / post-bench RSS | **3.6 MB** idle, **4.4 MB** post-bench under 16 concurrent clients |
 | Throughput (in-memory, 16c `P=16`) | **970,459 `SET`/s** · **851,508 `GET`/s** · **985,737 `HSET`/s** · **912,448 `HGET`/s** · **1,048,796 `ZADD`/s** |
@@ -26,11 +26,28 @@ A Redis Core-compatible, pipelined RESP2 server written from scratch in [Rain](h
 - [`src/store.rain`](src/store.rain), [`src/aof.rain`](src/aof.rain), [`src/server.rain`](src/server.rain): `Evented` M:N fiber TCP server, zero-alloc `buf_consume_front` receive framing, single-`when` pipelined batches & atomic `MULTI`/`EXEC`/`DISCARD`, zero-polling `when ... retry` indefinite `BLPOP`/`BRPOP`, group-commit AOF writer + atomic `BGREWRITEAOF`, and graceful `SIGTERM`/`SIGINT` drain.
 - [`src/sim_vopr.rain`](src/sim_vopr.rain): Deterministic `rain sim` VOPR harness verifying multi-type AOF durability, `BGREWRITEAOF`, `sim_crash_recover()`, `clock_tick()`, and TTL expiry under combined fault injection.
 
-## Usage
+## Quickstart
+
+Install Rain `v0.9.1` (macOS Apple Silicon/Intel or Linux):
+
+```bash
+brew install robertguss/tap/rain
+rain version
+```
+
+Build and run `drain`:
 
 ```bash
 rain build --release -o /tmp/drain
 /tmp/drain --host 127.0.0.1 --port 6379 --aof /tmp/drain.aof --fsync everysec
+```
+
+Test with `redis-cli` or any RESP2 client:
+
+```bash
+redis-cli -p 6379 PING
+redis-cli -p 6379 SET hello rain
+redis-cli -p 6379 GET hello
 ```
 
 CLI options:
@@ -48,4 +65,4 @@ RAIN_CHECK_LEAKS=1 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 rai
 RAIN_CHECK_LEAKS=1 UBSAN_OPTIONS=halt_on_error=1 rain sim --jobs 8 --seeds 200 --faults net,files,clock,oom,sched,crash --rate 15 --sanitize --json src/sim_vopr.rain
 ```
 
-See [`GAPS.md`](GAPS.md) for the Rain compiler/stdlib/CLI gaps surfaced across Milestones 1–2 (and which ones were fixed in Rain `0.9.1-dev` PR #23).
+See [`GAPS.md`](GAPS.md) for the Rain compiler/stdlib/CLI gaps surfaced across Milestones 1–2 (all 7 concrete gaps shipped in Rain `v0.9.1`).
