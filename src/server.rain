@@ -1,0 +1,622 @@
+module Server
+
+import Types
+import Resp
+import Store
+import Aof
+
+pub struct AofMeta {
+    enqueued_seq: Int,
+    synced_seq: Int,
+    rewrite_req: Bool,
+    closed: Bool,
+    io_err: Int
+}
+
+struct BatchOut {
+    reply: Bytes,
+    consumed: Int,
+    wait_seq: Int,
+    auth_ok: Bool,
+    client_name: Bytes,
+    want_quit: Bool,
+    proto_err: Bool,
+    oom: Bool
+}
+
+struct AofDrain {
+    data: Bytes,
+    seq: Int,
+    rewrite: Bool,
+    closed: Bool
+}
+
+fn empty_batch(auth_ok: Bool, cname: read Bytes, oom: Bool) -> BatchOut {
+    var cn = ""
+    match bytes_clone(read cname) {
+        ok(b) => {
+            cn = b
+        }
+        err(_) => {
+        }
+    }
+    return BatchOut { reply: "", consumed: 0, wait_seq: 0, auth_ok: auth_ok, client_name: cn, want_quit: false, proto_err: false, oom: oom }
+}
+
+fn exec_batch_in_when(
+    vals: inout Map(Bytes, Bytes),
+    expires: inout Map(Bytes, Int),
+    stats: inout ServerStats,
+    aof_buf: inout ByteBuf,
+    aof_meta: inout AofMeta,
+    rx: read ByteBuf,
+    now_ms: Int,
+    auth_in: Bool,
+    cname_in: read Bytes,
+    requirepass: read Bytes,
+    aof_enabled: Bool
+) -> Result(BatchOut, DrainError) {
+    let n = buf_len(read rx)
+    let sl = try buf_slice(read rx, 0, n) else DrainError.Oom
+    var auth_ok = auth_in
+    var cname = try bytes_clone(read cname_in) else DrainError.Oom
+    var want_quit = false
+    var want_rewrite = false
+    var proto_err = false
+    var pos = 0
+    var wait_seq = 0
+    with var args = try list_new(ArgSpan, 8) else DrainError.Oom {
+        with var tx = try buf_new(256) else DrainError.Oom {
+            with var laof = try buf_new(128) else DrainError.Oom {
+                while pos < n and not want_quit {
+                    match Resp.parse_command(sl, pos, inout args) {
+                        ok(pr) => {
+                            if pr.argc > 0 {
+                                stats.total_cmds = stats.total_cmds +% 1
+                                try Store.exec_command(
+                                    inout vals,
+                                    inout expires,
+                                    inout stats,
+                                    sl,
+                                    read args,
+                                    now_ms,
+                                    inout auth_ok,
+                                    read requirepass,
+                                    inout tx,
+                                    inout laof,
+                                    aof_enabled,
+                                    inout want_rewrite,
+                                    inout want_quit,
+                                    inout cname
+                                )
+                            }
+                            pos = pos +% pr.consumed
+                        }
+                        err(e) => {
+                            if Eq.eq(read e, read DrainError.Incomplete) {
+                                break
+                            }
+                            try Resp.write_err(inout tx, str_slice("ERR Protocol error"))
+                            proto_err = true
+                            pos = n
+                            break
+                        }
+                    }
+                }
+                if aof_enabled and buf_len(read laof) > 0 {
+                    let asl = try buf_slice(read laof, 0, buf_len(read laof)) else DrainError.Oom
+                    try buf_append_slice(inout aof_buf, asl) else DrainError.Oom
+                    aof_meta.enqueued_seq = aof_meta.enqueued_seq +% 1
+                    wait_seq = aof_meta.enqueued_seq
+                }
+                if aof_enabled and want_rewrite {
+                    aof_meta.rewrite_req = true
+                }
+                let tsl = try buf_slice(read tx, 0, buf_len(read tx)) else DrainError.Oom
+                let reply = try bytes_from_slice(tsl) else DrainError.Oom
+                return ok(BatchOut { reply: reply, consumed: pos, wait_seq: wait_seq, auth_ok: auth_ok, client_name: cname, want_quit: want_quit, proto_err: proto_err, oom: false })
+            } close buf_free(take laof)
+        } close buf_free(take tx)
+    } close list_free(take args)
+}
+
+fn send_all_bytes(stream: read TcpStream, data: read Bytes) -> Result(Unit, DrainError) with Net {
+    let total = bytes_len(read data)
+    if total == 0 {
+        return ok(())
+    }
+    let sl = try bytes_slice(read data, 0, total) else DrainError.Oom
+    var off = 0
+    while off < total {
+        let end = total
+        if off < 0 or off > end or end > slice_len(sl) {
+            return err(DrainError.Io(1))
+        }
+        with var chunk = try buf_new(end -% off) else DrainError.Oom {
+            try buf_append_slice(inout chunk, sl[off .. end]) else DrainError.Oom
+            let sent = try map_err(tcp_send_buf(read stream, read chunk), |ec| => DrainError.Io(ec))
+            if sent <= 0 {
+                return err(DrainError.Io(5))
+            }
+            off = off +% sent
+        } close buf_free(take chunk)
+    }
+    return ok(())
+}
+
+fn compact_rx(rx: inout ByteBuf, consumed: Int) -> Result(Unit, DrainError) {
+    let n = buf_len(read rx)
+    if consumed <= 0 {
+        return ok(())
+    }
+    if consumed >= n {
+        buf_clear(inout rx)
+        return ok(())
+    }
+    with var tail = try buf_new(n -% consumed) else DrainError.Oom {
+        let sl = try buf_slice(read rx, consumed, n -% consumed) else DrainError.Oom
+        try buf_append_slice(inout tail, sl) else DrainError.Oom
+        buf_clear(inout rx)
+        let tsl = try buf_slice(read tail, 0, buf_len(read tail)) else DrainError.Oom
+        try buf_append_slice(inout rx, tsl) else DrainError.Oom
+    } close buf_free(take tail)
+    return ok(())
+}
+
+fn serve_conn(
+    stream: take TcpStream,
+    vals_c: Cown(Map(Bytes, Bytes)),
+    exps_c: Cown(Map(Bytes, Int)),
+    stats_c: Cown(ServerStats),
+    aof_buf_c: Cown(ByteBuf),
+    aof_meta_c: Cown(AofMeta),
+    requirepass: read Bytes,
+    fsync: FsyncMode,
+    aof_enabled: Bool,
+    read_timeout_ms: Int
+) -> Unit with Net, Clock {
+    with conn = stream {
+        when (inout stats_c) {
+            stats_c.total_conns = stats_c.total_conns +% 1
+            stats_c.active_conns = stats_c.active_conns +% 1
+        }
+        var auth_ok = bytes_len(read requirepass) == 0
+        var cname = ""
+        _ = tcp_set_timeout(read conn, read_timeout_ms)
+        match buf_new(16384) {
+            ok(rx0) => {
+                with var rx = rx0 {
+                    var running = true
+                    while running {
+                        let got_res = tcp_recv_buf(read conn, inout rx, 16384)
+                        match got_res {
+                            ok(got) => {
+                                if got <= 0 {
+                                    running = false
+                                } else {
+                                    let now_ms = clock_wall_ms()
+                                    let bout = when (
+                                        inout vals_c,
+                                        inout exps_c,
+                                        inout stats_c,
+                                        inout aof_buf_c,
+                                        inout aof_meta_c
+                                    ) {
+                                        let r = exec_batch_in_when(
+                                            inout vals_c,
+                                            inout exps_c,
+                                            inout stats_c,
+                                            inout aof_buf_c,
+                                            inout aof_meta_c,
+                                            read rx,
+                                            now_ms,
+                                            auth_ok,
+                                            read cname,
+                                            read requirepass,
+                                            aof_enabled
+                                        )
+                                        match r {
+                                            ok(b) => {
+                                                yield b
+                                            }
+                                            err(_) => {
+                                                yield empty_batch(auth_ok, read cname, true)
+                                            }
+                                        }
+                                    }
+                                    if bout.oom {
+                                        _ = send_all_bytes(read conn, "-ERR out of memory\r\n")
+                                        running = false
+                                    } else {
+                                        auth_ok = bout.auth_ok
+                                        cname = bout.client_name
+                                        var send_err_aof = false
+                                        if aof_enabled and Eq.eq(read fsync, read FsyncMode.Always) and bout.wait_seq > 0 {
+                                            let wseq = bout.wait_seq
+                                            let io_rc = when (read aof_meta_c) {
+                                                if aof_meta_c.synced_seq < wseq and not aof_meta_c.closed and aof_meta_c.io_err == 0 {
+                                                    retry
+                                                }
+                                                yield aof_meta_c.io_err
+                                            }
+                                            if io_rc != 0 {
+                                                send_err_aof = true
+                                            }
+                                        }
+                                        if send_err_aof {
+                                            _ = send_all_bytes(read conn, "-ERR AOF write failed\r\n")
+                                            running = false
+                                        } else if bytes_len(read bout.reply) > 0 {
+                                            match send_all_bytes(read conn, read bout.reply) {
+                                                ok(_) => {
+                                                }
+                                                err(_) => {
+                                                    running = false
+                                                }
+                                            }
+                                        }
+                                        if running {
+                                            match compact_rx(inout rx, bout.consumed) {
+                                                ok(_) => {
+                                                }
+                                                err(_) => {
+                                                    running = false
+                                                }
+                                            }
+                                        }
+                                        if bout.want_quit or bout.proto_err {
+                                            running = false
+                                        }
+                                    }
+                                }
+                            }
+                            err(ec) => {
+                                if ec == 12 {
+                                    let stop_now = when (read stats_c) {
+                                        yield stats_c.shutting_down
+                                    }
+                                    if stop_now {
+                                        running = false
+                                    }
+                                } else {
+                                    running = false
+                                }
+                            }
+                        }
+                    }
+                } close buf_free(take rx)
+            }
+            err(_) => {
+            }
+        }
+        when (inout stats_c) {
+            stats_c.active_conns = stats_c.active_conns -% 1
+        }
+    } close tcp_close_stream(take conn)
+}
+
+fn drain_aof_buf(
+    aof_buf: inout ByteBuf,
+    aof_meta: inout AofMeta
+) -> AofDrain {
+    let n = buf_len(read aof_buf)
+    var payload = ""
+    if n > 0 {
+        match buf_slice(read aof_buf, 0, n) {
+            ok(sl) => {
+                match bytes_from_slice(sl) {
+                    ok(b) => {
+                        payload = b
+                        buf_clear(inout aof_buf)
+                    }
+                    err(_) => {
+                        aof_meta.io_err = 2
+                    }
+                }
+            }
+            err(_) => {
+                aof_meta.io_err = 2
+            }
+        }
+    }
+    let rew = aof_meta.rewrite_req
+    aof_meta.rewrite_req = false
+    return AofDrain { data: payload, seq: aof_meta.enqueued_seq, rewrite: rew, closed: aof_meta.closed }
+}
+
+fn snapshot_in_when(
+    vals: read Map(Bytes, Bytes),
+    expires: read Map(Bytes, Int),
+    now_ms: Int
+) -> Result(Bytes, DrainError) {
+    with var b = try buf_new(1024) else DrainError.Oom {
+        try Store.snapshot_aof(read vals, read expires, now_ms, inout b)
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DrainError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DrainError.Oom)
+    } close buf_free(take b)
+}
+
+fn do_rewrite_snapshot(
+    aof_path: read Bytes,
+    vals_c: Cown(Map(Bytes, Bytes)),
+    exps_c: Cown(Map(Bytes, Int)),
+    stats_c: Cown(ServerStats),
+    now_ms: Int
+) -> Result(Unit, DrainError) with Files {
+    let snap_bytes = when (read vals_c, read exps_c) {
+        yield snapshot_in_when(read vals_c, read exps_c, now_ms)
+    }
+    let bytes_val = try snap_bytes
+    with var sb = try buf_new(bytes_len(read bytes_val) +% 16) else DrainError.Oom {
+        try buf_append_bytes(inout sb, read bytes_val) else DrainError.Oom
+        try Aof.rewrite_atomic(read aof_path, read sb)
+    } close buf_free(take sb)
+    when (inout stats_c) {
+        stats_c.aof_rewrites = stats_c.aof_rewrites +% 1
+    }
+    return ok(())
+}
+
+fn aof_writer_loop(
+    aof_path: read Bytes,
+    fsync: FsyncMode,
+    vals_c: Cown(Map(Bytes, Bytes)),
+    exps_c: Cown(Map(Bytes, Int)),
+    stats_c: Cown(ServerStats),
+    aof_buf_c: Cown(ByteBuf),
+    aof_meta_c: Cown(AofMeta)
+) -> Unit with Files, Clock {
+    var last_sync = clock_now_ms()
+    var done = false
+    while not done {
+        let d = when (inout aof_buf_c, inout aof_meta_c) {
+            if buf_len(read aof_buf_c) == 0 and not aof_meta_c.rewrite_req and not aof_meta_c.closed {
+                retry
+            }
+            yield drain_aof_buf(inout aof_buf_c, inout aof_meta_c)
+        }
+        var err_code = 0
+        if bytes_len(read d.data) > 0 {
+            match buf_new(bytes_len(read d.data) +% 16) {
+                ok(wb0) => {
+                    with var wb = wb0 {
+                        match buf_append_bytes(inout wb, read d.data) {
+                            ok(_) => {
+                                match file_open(read aof_path, 2) {
+                                    ok(f0) => {
+                                        with f = f0 {
+                                            match Aof.write_all_file(read f, read wb) {
+                                                ok(_) => {
+                                                    let now = clock_now_ms()
+                                                    let need_sync = Eq.eq(read fsync, read FsyncMode.Always) or
+                                                    d.closed or
+                                                    (Eq.eq(read fsync, read FsyncMode.EverySec) and now -% last_sync >= 1000)
+                                                    if need_sync {
+                                                        match file_sync_fd(read f) {
+                                                            ok(_) => {
+                                                                last_sync = now
+                                                            }
+                                                            err(ec) => {
+                                                                err_code = ec
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                err(_) => {
+                                                    err_code = 5
+                                                }
+                                            }
+                                        } close file_close(take f)
+                                    }
+                                    err(ec) => {
+                                        err_code = ec
+                                    }
+                                }
+                            }
+                            err(_) => {
+                                err_code = 2
+                            }
+                        }
+                    } close buf_free(take wb)
+                }
+                err(_) => {
+                    err_code = 2
+                }
+            }
+        }
+        if d.rewrite and err_code == 0 {
+            let now_w = clock_wall_ms()
+            match do_rewrite_snapshot(read aof_path, vals_c, exps_c, stats_c, now_w) {
+                ok(_) => {
+                }
+                err(_) => {
+                    err_code = 5
+                }
+            }
+        }
+        when (inout aof_meta_c) {
+            if err_code != 0 {
+                aof_meta_c.io_err = err_code
+            } else {
+                aof_meta_c.synced_seq = d.seq
+            }
+        }
+        if d.closed {
+            done = true
+        }
+    }
+}
+
+pub fn run_server_with_port(
+    cfg: read ServerConfig,
+    port_c: Cown(Int),
+    stop_c: Cown(Bool)
+) -> Result(ServerStats, DrainError) with Net, Files, Clock, Signal {
+    let start_ms = clock_wall_ms()
+    let aof_enabled = bytes_len(read cfg.aof_path) > 0
+    var init_vals = try map_new(Bytes, Bytes, 1024) else DrainError.Oom
+    match map_new(Bytes, Int, 128) {
+        ok(m0) => {
+            var init_exps = m0
+            var init_stats = Types.make_stats(start_ms)
+            if aof_enabled {
+                match Aof.replay_aof(
+                    read cfg.aof_path,
+                    inout init_vals,
+                    inout init_exps,
+                    inout init_stats,
+                    start_ms
+                ) {
+                    ok(_) => {
+                    }
+                    err(e) => {
+                        map_free(take init_exps)
+                        map_free(take init_vals)
+                        return err(e)
+                    }
+                }
+            }
+            match buf_new(4096) {
+                ok(b0) => {
+                    return run_server_loop(
+                        read cfg,
+                        port_c,
+                        stop_c,
+                        take init_vals,
+                        take init_exps,
+                        init_stats,
+                        take b0,
+                        aof_enabled
+                    )
+                }
+                err(_) => {
+                    map_free(take init_exps)
+                    map_free(take init_vals)
+                    return err(DrainError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            map_free(take init_vals)
+            return err(DrainError.Oom)
+        }
+    }
+}
+
+fn run_server_loop(
+    cfg: read ServerConfig,
+    port_c: Cown(Int),
+    stop_c: Cown(Bool),
+    init_vals: take Map(Bytes, Bytes),
+    init_exps: take Map(Bytes, Int),
+    init_stats: ServerStats,
+    init_aof_buf: take ByteBuf,
+    aof_enabled: Bool
+) -> Result(ServerStats, DrainError) with Net, Files, Clock, Signal {
+    let init_meta = AofMeta { enqueued_seq: 0, synced_seq: 0, rewrite_req: false, closed: false, io_err: 0 }
+    with cown vals_c = init_vals {
+        with cown exps_c = init_exps {
+            with cown stats_c = init_stats {
+                with cown aof_buf_c = init_aof_buf {
+                    with cown aof_meta_c = init_meta {
+                        with listener = try map_err(
+                            tcp_listen_addr(read cfg.host, cfg.port),
+                            |ec| => DrainError.Io(ec)
+                        ) {
+                            let bound_port = tcp_local_port(read listener)
+                            when (inout port_c) {
+                                port_c = bound_port
+                            }
+                            let aof_p = try bytes_clone(read cfg.aof_path) else DrainError.Oom
+                            let req_pass = try bytes_clone(read cfg.requirepass) else DrainError.Oom
+                            let fsync_m = cfg.fsync
+                            let rto = cfg.read_timeout_ms
+                            scope {
+                                if aof_enabled {
+                                    spawn [vals_c, exps_c, stats_c, aof_buf_c, aof_meta_c, aof_p, fsync_m] {
+                                        aof_writer_loop(
+                                            read aof_p,
+                                            fsync_m,
+                                            vals_c,
+                                            exps_c,
+                                            stats_c,
+                                            aof_buf_c,
+                                            aof_meta_c
+                                        )
+                                    }
+                                }
+                                var accepting = true
+                                var last_sweep = clock_now_ms()
+                                while accepting {
+                                    let sig = signal_poll()
+                                    let ext_stop = when (read stop_c) {
+                                        yield stop_c
+                                    }
+                                    if sig != 0 or ext_stop {
+                                        accepting = false
+                                    } else {
+                                        let now_m = clock_now_ms()
+                                        if now_m -% last_sweep >= 1000 {
+                                            last_sweep = now_m
+                                            let now_w = clock_wall_ms()
+                                            when (inout vals_c, inout exps_c, inout stats_c) {
+                                                _ = Store.sweep_expired(inout vals_c, inout exps_c, inout stats_c, now_w)
+                                            }
+                                        }
+                                        match tcp_accept_for(read listener, 100) {
+                                            ok(stream) => {
+                                                spawn [
+                                                    take stream,
+                                                    vals_c,
+                                                    exps_c,
+                                                    stats_c,
+                                                    aof_buf_c,
+                                                    aof_meta_c,
+                                                    req_pass,
+                                                    fsync_m,
+                                                    aof_enabled,
+                                                    rto
+                                                ] {
+                                                    serve_conn(
+                                                        take stream,
+                                                        vals_c,
+                                                        exps_c,
+                                                        stats_c,
+                                                        aof_buf_c,
+                                                        aof_meta_c,
+                                                        read req_pass,
+                                                        fsync_m,
+                                                        aof_enabled,
+                                                        rto
+                                                    )
+                                                }
+                                            }
+                                            err(ec) => {
+                                                if ec != 12 and ec != 4 {
+                                                    let sig2 = signal_poll()
+                                                    if sig2 != 0 {
+                                                        accepting = false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                when (inout stats_c) {
+                                    stats_c.shutting_down = true
+                                }
+                                when (inout aof_meta_c) {
+                                    aof_meta_c.closed = true
+                                }
+                            }
+                        } close tcp_close_listener(take listener)
+                        let final_st = when (read stats_c) {
+                            yield stats_c
+                        }
+                        return ok(final_st)
+                    }
+                } close buf_free(take aof_buf_c)
+            }
+        } close map_free(take exps_c)
+    } close map_free(take vals_c)
+}

@@ -1,0 +1,164 @@
+module Aof
+
+import Types
+import Resp
+import Store
+
+pub fn write_all_file(f: read File, data: read ByteBuf) -> Result(Unit, DrainError) with Files {
+    let total = buf_len(read data)
+    if total == 0 {
+        return ok(())
+    }
+    let sl = try buf_slice(read data, 0, total) else DrainError.Oom
+    var off = 0
+    while off < total {
+        with var chunk = try buf_new(4096) else DrainError.Oom {
+            let rem = total -% off
+            var step = rem
+            if step > 65536 {
+                step = 65536
+            }
+            let end = off +% step
+            if off < 0 or end < off or end > slice_len(sl) {
+                return err(DrainError.Io(1))
+            }
+            try buf_append_slice(inout chunk, sl[off .. end]) else DrainError.Oom
+            let w = try map_err(file_write_chunk(read f, read chunk), |ec| => DrainError.Io(ec))
+            if w <= 0 {
+                return err(DrainError.Io(5))
+            }
+            off = off +% w
+        } close buf_free(take chunk)
+    }
+    return ok(())
+}
+
+pub fn replay_aof(
+    path: read Bytes,
+    vals: inout Map(Bytes, Bytes),
+    expires: inout Map(Bytes, Int),
+    stats: inout ServerStats,
+    now_ms: Int
+) -> Result(Int, DrainError) with Files {
+    if bytes_len(read path) == 0 or not file_exists(read path) {
+        return ok(0)
+    }
+    var applied = 0
+    with var raw = try buf_new(4096) else DrainError.Oom {
+        with f = try map_err(file_open(read path, 0), |ec| => DrainError.Io(ec)) {
+            var eof = false
+            while not eof {
+                let got = try map_err(
+                    file_read_chunk(read f, inout raw, 65536),
+                    |ec| => DrainError.Io(ec)
+                )
+                if got == 0 {
+                    eof = true
+                }
+            }
+        } close file_close(take f)
+        let n = buf_len(read raw)
+        if n == 0 {
+            return ok(0)
+        }
+        let sl = try buf_slice(read raw, 0, n) else DrainError.Oom
+        var auth = true
+        var rew = false
+        var quit = false
+        var cname = ""
+        with var args = try list_new(ArgSpan, 8) else DrainError.Oom {
+            with var out = try buf_new(128) else DrainError.Oom {
+                with var dummy_aof = try buf_new(16) else DrainError.Oom {
+                    var pos = 0
+                    while pos < n {
+                        match Resp.parse_command(sl, pos, inout args) {
+                            ok(pr) => {
+                                buf_clear(inout out)
+                                try Store.exec_command(
+                                    inout vals,
+                                    inout expires,
+                                    inout stats,
+                                    sl,
+                                    read args,
+                                    now_ms,
+                                    inout auth,
+                                    "",
+                                    inout out,
+                                    inout dummy_aof,
+                                    false,
+                                    inout rew,
+                                    inout quit,
+                                    inout cname
+                                )
+                                applied = applied +% 1
+                                pos = pos +% pr.consumed
+                            }
+                            err(_) => {
+                                break
+                            }
+                        }
+                    }
+                } close buf_free(take dummy_aof)
+            } close buf_free(take out)
+        } close list_free(take args)
+    } close buf_free(take raw)
+    return ok(applied)
+}
+
+pub fn rewrite_atomic(
+    path: read Bytes,
+    snapshot: read ByteBuf
+) -> Result(Unit, DrainError) with Files {
+    if bytes_len(read path) == 0 {
+        return ok(())
+    }
+    with var tmp_b = try buf_new(bytes_len(read path) +% 8) else DrainError.Oom {
+        try buf_append_bytes(inout tmp_b, read path) else DrainError.Oom
+        try buf_append_bytes(inout tmp_b, ".tmp") else DrainError.Oom
+        let tsl = try buf_slice(read tmp_b, 0, buf_len(read tmp_b)) else DrainError.Oom
+        let tmp_path = try bytes_from_slice(tsl) else DrainError.Oom
+        with f = try map_err(file_open(read tmp_path, 1), |ec| => DrainError.Io(ec)) {
+            try write_all_file(read f, read snapshot)
+            try map_err(file_sync_fd(read f), |ec| => DrainError.Io(ec))
+        } close file_close(take f)
+        try map_err(file_rename(read tmp_path, read path), |ec| => DrainError.Io(ec))
+    } close buf_free(take tmp_b)
+    return ok(())
+}
+
+test "aof replays valid records, tolerates torn tail, and rewrites atomically" {
+    handle Files with OsFiles {
+        let p = "/tmp/drain_test_aof.aof"
+        _ = file_remove(read p)
+        with var payload = try buf_new(128) else 1 {
+            try Resp.encode_cmd_3(inout payload, str_slice("SET"), "a", "1") else 2
+            try Resp.encode_cmd_3(inout payload, str_slice("SET"), "b", "2") else 3
+            try buf_append_bytes(inout payload, "*3\r\n$3\r\nSET\r\n$1\r\nc\r\n$5\r\ntorn") else 4
+            with f = try file_open(read p, 1) else 5 {
+                try write_all_file(read f, read payload) else 6
+                try file_sync_fd(read f) else 7
+            } close file_close(take f)
+        } close buf_free(take payload)
+        with var vals = try map_new(Bytes, Bytes, 16) else 8 {
+            with var expires = try map_new(Bytes, Int, 8) else 9 {
+                var st = Types.make_stats(1000)
+                let applied = try replay_aof(read p, inout vals, inout expires, inout st, 1000) else 10
+                expect_eq(applied, 2)
+                expect_eq(map_len(read vals), 2)
+                with var snap = try buf_new(128) else 11 {
+                    try Store.snapshot_aof(read vals, read expires, 1000, inout snap) else 12
+                    try rewrite_atomic(read p, read snap) else 13
+                } close buf_free(take snap)
+            } close map_free(take expires)
+        } close map_free(take vals)
+        with var vals2 = try map_new(Bytes, Bytes, 16) else 14 {
+            with var expires2 = try map_new(Bytes, Int, 8) else 15 {
+                var st2 = Types.make_stats(1000)
+                let applied2 = try replay_aof(read p, inout vals2, inout expires2, inout st2, 1000) else 16
+                expect_eq(applied2, 2)
+                expect_eq(map_len(read vals2), 2)
+            } close map_free(take expires2)
+        } close map_free(take vals2)
+        _ = file_remove(read p)
+    }
+}

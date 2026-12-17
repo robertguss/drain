@@ -1,0 +1,42 @@
+module Types
+
+derive(Eq)
+pub enum DrainError {
+    Incomplete,
+    Protocol,
+    Io(Int),
+    BadArgs,
+    Oom
+}
+
+derive(Eq)
+pub enum FsyncMode {
+    Always,
+    EverySec,
+    No
+}
+
+pub struct ServerConfig {
+    host: Bytes,
+    port: Int,
+    aof_path: Bytes,
+    fsync: FsyncMode,
+    requirepass: Bytes,
+    read_timeout_ms: Int
+}
+
+pub value struct ServerStats {
+    total_conns: Int,
+    active_conns: Int,
+    total_cmds: Int,
+    expired_keys: Int,
+    aof_rewrites: Int,
+    start_ms: Int,
+    last_fsync_ms: Int,
+    aof_dirty: Bool,
+    shutting_down: Bool
+}
+
+pub fn make_stats(now_ms: Int) -> ServerStats {
+    return ServerStats { total_conns: 0, active_conns: 0, total_cmds: 0, expired_keys: 0, aof_rewrites: 0, start_ms: now_ms, last_fsync_ms: now_ms, aof_dirty: false, shutting_down: false }
+}

@@ -1,0 +1,177 @@
+module Main
+
+import std.Cli
+import std.Str
+import Types
+import Server
+
+fn print_usage() -> Unit with Stdio {
+    _ = stdio_write("drain 0.1.0 - Redis-compatible RESP2 server written in Rain 0.9.0")
+    _ = stdio_write("")
+    _ = stdio_write("usage: drain [options]")
+    _ = stdio_write("options:")
+    _ = stdio_write("  --host ADDR           bind address (default: 127.0.0.1)")
+    _ = stdio_write("  --port PORT           listen port (default: 6379)")
+    _ = stdio_write("  --aof PATH            append-only file path (default: disabled)")
+    _ = stdio_write("  --fsync MODE          always | everysec | no (default: everysec)")
+    _ = stdio_write("  --requirepass PASS    require AUTH password")
+    _ = stdio_write("  --help, -h            show this help")
+}
+
+fn fill_opts(opts: inout List(Bytes)) -> Result(Unit, DrainError) {
+    _ = try list_push(inout opts, "--host") else DrainError.Oom
+    _ = try list_push(inout opts, "--port") else DrainError.Oom
+    _ = try list_push(inout opts, "--aof") else DrainError.Oom
+    _ = try list_push(inout opts, "--fsync") else DrainError.Oom
+    _ = try list_push(inout opts, "--requirepass") else DrainError.Oom
+    return ok(())
+}
+
+fn opt_or_default(
+    argv: read List(Bytes),
+    opts: read List(Bytes),
+    flag: read Bytes,
+    fallback: read Bytes
+) -> Result(Bytes, DrainError) {
+    match Cli.get_option_with(read argv, read opts, read flag) {
+        ok(v) => {
+            return ok(v)
+        }
+        err(e) => {
+            if Eq.eq(read e, read CliError.NotFound) {
+                return map_err(bytes_clone(read fallback), |_| => DrainError.Oom)
+            }
+            return err(DrainError.BadArgs)
+        }
+    }
+}
+
+fn parse_config() -> Result(ServerConfig, DrainError) with Env, Stdio {
+    with var argv = try Cli.collect_args() else DrainError.Oom {
+        with var opts = try list_new(Bytes, 8) else DrainError.Oom {
+            try fill_opts(inout opts)
+            if Cli.has_flag_with(read argv, read opts, "--help") or
+            Cli.has_flag_with(read argv, read opts, "-h") {
+                print_usage()
+                return err(DrainError.Incomplete)
+            }
+            let host = try opt_or_default(read argv, read opts, "--host", "127.0.0.1")
+            let port_s = try opt_or_default(read argv, read opts, "--port", "6379")
+            let psl = try bytes_slice(read port_s, 0, bytes_len(read port_s)) else DrainError.Oom
+            let port = try slice_parse_int(Str.trim(psl)) else DrainError.BadArgs
+            if port < 0 or port > 65535 {
+                return err(DrainError.BadArgs)
+            }
+            let aof_path = try opt_or_default(read argv, read opts, "--aof", "")
+            let fsync_s = try opt_or_default(read argv, read opts, "--fsync", "everysec")
+            var fsync = FsyncMode.EverySec
+            if bytes_eq(read fsync_s, "always") {
+                fsync = FsyncMode.Always
+            } else if bytes_eq(read fsync_s, "no") {
+                fsync = FsyncMode.No
+            } else if not bytes_eq(read fsync_s, "everysec") {
+                return err(DrainError.BadArgs)
+            }
+            let requirepass = try opt_or_default(read argv, read opts, "--requirepass", "")
+            return ok(ServerConfig { host: host, port: port, aof_path: aof_path, fsync: fsync, requirepass: requirepass, read_timeout_ms: 250 })
+        } close list_free(take opts)
+    } close list_free(take argv)
+}
+
+fn run_main() -> Result(Int, DrainError) with Net, Files, Clock, Env, Stdio, Signal {
+    var cfg = ServerConfig { host: "127.0.0.1", port: 6379, aof_path: "", fsync: FsyncMode.EverySec, requirepass: "", read_timeout_ms: 250 }
+    match parse_config() {
+        ok(c) => {
+            cfg = c
+        }
+        err(e) => {
+            if Eq.eq(read e, read DrainError.Incomplete) {
+                return ok(0)
+            }
+            return err(e)
+        }
+    }
+    try map_err(signal_listen(2), |ec| => DrainError.Io(ec))
+    try map_err(signal_listen(15), |ec| => DrainError.Io(ec))
+    with cown port_c = 0 {
+        with cown stop_c = false {
+            scope {
+                spawn [port_c, cfg] {
+                    let bp = when (read port_c) {
+                        if port_c == 0 {
+                            retry
+                        }
+                        yield port_c
+                    }
+                    if bp > 0 {
+                        match buf_new(128) {
+                            ok(b0) => {
+                                with var b = b0 {
+                                    _ = buf_append_bytes(inout b, "drain listening on ")
+                                    _ = buf_append_bytes(inout b, read cfg.host)
+                                    _ = buf_append_bytes(inout b, ":")
+                                    _ = buf_append_int(inout b, bp)
+                                    match buf_slice(read b, 0, buf_len(read b)) {
+                                        ok(sl) => {
+                                            match bytes_from_slice(sl) {
+                                                ok(line) => {
+                                                    _ = stdio_write(read line)
+                                                }
+                                                err(_) => {
+                                                }
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                } close buf_free(take b)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                }
+                let res = Server.run_server_with_port(read cfg, port_c, stop_c)
+                when (inout port_c) {
+                    if port_c == 0 {
+                        port_c = -1
+                    }
+                }
+                _ = try res
+            }
+        }
+    }
+    return ok(0)
+}
+
+fn main() -> Int {
+    handle Net with Evented {
+        handle Files with OsFiles {
+            handle Clock with OsClock {
+                handle Env with OsEnv {
+                    handle Stdio with OsStdio {
+                        handle Signal with OsSignal {
+                            match run_main() {
+                                ok(rc) => {
+                                    return rc
+                                }
+                                err(e) => {
+                                    match e {
+                                        DrainError.BadArgs => {
+                                            _ = stdio_write_err("drain error: invalid arguments (try --help)")
+                                            return 2
+                                        }
+                                        _ => {
+                                            _ = stdio_write_err("drain error: runtime/io failure")
+                                            return 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

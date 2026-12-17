@@ -1,0 +1,120 @@
+module Glob
+
+fn match_at[rp, rs](pat: Slice(rp), pi_in: Int, s: Slice(rs), si_in: Int, depth: Int) -> Bool {
+    if depth > 64 or pi_in < 0 or si_in < 0 {
+        return false
+    }
+    let plen = slice_len(pat)
+    let slen = slice_len(s)
+    var pi = pi_in
+    var si = si_in
+    while pi < plen {
+        let pb = pat[pi]
+        if pb == '*' {
+            while pi < plen and pat[pi] == '*' {
+                pi = pi + 1
+            }
+            if pi == plen {
+                return true
+            }
+            var k = si
+            while k <= slen {
+                if match_at(pat, pi, s, k, depth +% 1) {
+                    return true
+                }
+                k = k + 1
+            }
+            return false
+        }
+        if si >= slen {
+            return false
+        }
+        if pb == '?' {
+            pi = pi + 1
+            si = si + 1
+        } else if pb == '\\' {
+            pi = pi + 1
+            if pi >= plen {
+                return false
+            }
+            if pat[pi] != s[si] {
+                return false
+            }
+            pi = pi + 1
+            si = si + 1
+        } else if pb == '[' {
+            pi = pi + 1
+            var neg = false
+            if pi < plen and pat[pi] == '^' {
+                neg = true
+                pi = pi + 1
+            }
+            var matched = false
+            let ch = s[si]
+            var closed = false
+            while pi < plen {
+                let c0 = pat[pi]
+                if c0 == ']' {
+                    closed = true
+                    pi = pi + 1
+                    break
+                }
+                if c0 == '\\' and pi + 1 < plen {
+                    if pat[pi + 1] == ch {
+                        matched = true
+                    }
+                    pi = pi + 2
+                } else if pi + 2 < plen and pat[pi + 1] == '-' and pat[pi + 2] != ']' {
+                    let lo = c0
+                    let hi = pat[pi + 2]
+                    if ch >= lo and ch <= hi {
+                        matched = true
+                    }
+                    pi = pi + 3
+                } else {
+                    if c0 == ch {
+                        matched = true
+                    }
+                    pi = pi + 1
+                }
+            }
+            if not closed {
+                return false
+            }
+            if neg {
+                matched = not matched
+            }
+            if not matched {
+                return false
+            }
+            si = si + 1
+        } else {
+            if pb != s[si] {
+                return false
+            }
+            pi = pi + 1
+            si = si + 1
+        }
+    }
+    return si == slen
+}
+
+pub fn matches[rp, rs](pattern: Slice(rp), text: Slice(rs)) -> Bool {
+    return match_at(pattern, 0, text, 0, 0)
+}
+
+test "glob matches wildcards, char classes, ranges, negation, and escapes" {
+    expect(matches(str_slice("*"), str_slice("anything")))
+    expect(matches(str_slice("user:*:session"), str_slice("user:42:session")))
+    expect(not matches(str_slice("user:*:session"), str_slice("user:42:token")))
+    expect(matches(str_slice("h?llo"), str_slice("hello")))
+    expect(not matches(str_slice("h?llo"), str_slice("hllo")))
+    expect(matches(str_slice("h[ae]llo"), str_slice("hallo")))
+    expect(not matches(str_slice("h[ae]llo"), str_slice("hillo")))
+    expect(matches(str_slice("h[^e]llo"), str_slice("hallo")))
+    expect(not matches(str_slice("h[^e]llo"), str_slice("hello")))
+    expect(matches(str_slice("k[0-9]"), str_slice("k7")))
+    expect(not matches(str_slice("k[0-9]"), str_slice("ka")))
+    expect(matches(str_slice("a\\*b"), str_slice("a*b")))
+    expect(not matches(str_slice("a\\*b"), str_slice("axb")))
+}

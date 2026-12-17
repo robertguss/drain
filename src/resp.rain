@@ -1,0 +1,312 @@
+module Resp
+
+import Types
+
+pub value struct ArgSpan {
+    off: Int,
+    len: Int
+}
+
+pub value struct ParseRes {
+    consumed: Int,
+    argc: Int
+}
+
+const RESP_MAX_ARGS: Int = 1048576
+const RESP_MAX_BULK: Int = 16777216
+
+pub fn arg_slice[r](raw: Slice(r), sp: ArgSpan) -> Result(Slice(r), DrainError) {
+    let n = slice_len(raw)
+    let off = sp.off
+    let slen = sp.len
+    if off < 0 or slen < 0 or off > n or slen > n - off {
+        return err(DrainError.Protocol)
+    }
+    let end = off + slen
+    if end < off or end > n {
+        return err(DrainError.Protocol)
+    }
+    return ok(raw[off .. end])
+}
+
+fn find_crlf[r](s: Slice(r), start: Int) -> Int {
+    let n = slice_len(s)
+    if start < 0 or start >= n {
+        return -1
+    }
+    var i = start
+    while i + 1 < n {
+        if s[i] == 13 and s[i + 1] == 10 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_lf[r](s: Slice(r), start: Int) -> Int {
+    let n = slice_len(s)
+    if start < 0 or start >= n {
+        return -1
+    }
+    var i = start
+    while i < n {
+        if s[i] == 10 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn parse_resp_array[r](
+    raw: Slice(r),
+    start: Int,
+    out_args: inout List(ArgSpan)
+) -> Result(ParseRes, DrainError) {
+    let n = slice_len(raw)
+    if start < 0 or start >= n {
+        return err(DrainError.Incomplete)
+    }
+    let hdr_start = start + 1
+    let hdr_end = find_crlf(raw, hdr_start)
+    if hdr_end < hdr_start or hdr_end > n {
+        if n - start > 64 {
+            return err(DrainError.Protocol)
+        }
+        return err(DrainError.Incomplete)
+    }
+    let argc = try slice_parse_int(raw[hdr_start .. hdr_end]) else DrainError.Protocol
+    if argc < 0 or argc > RESP_MAX_ARGS {
+        return err(DrainError.Protocol)
+    }
+    var pos = hdr_end + 2
+    var i = 0
+    while i < argc {
+        if pos < 0 or pos >= n {
+            return err(DrainError.Incomplete)
+        }
+        if raw[pos] != '$' {
+            return err(DrainError.Protocol)
+        }
+        let bstart = pos + 1
+        let blen_end = find_crlf(raw, bstart)
+        if blen_end < bstart or blen_end > n {
+            if n - pos > 64 {
+                return err(DrainError.Protocol)
+            }
+            return err(DrainError.Incomplete)
+        }
+        let blen = try slice_parse_int(raw[bstart .. blen_end]) else DrainError.Protocol
+        if blen < 0 or blen > RESP_MAX_BULK {
+            return err(DrainError.Protocol)
+        }
+        let data_start = blen_end + 2
+        if data_start > n or blen > n - data_start {
+            return err(DrainError.Incomplete)
+        }
+        let cr_pos = data_start + blen
+        if cr_pos + 1 >= n {
+            return err(DrainError.Incomplete)
+        }
+        if raw[cr_pos] != 13 or raw[cr_pos + 1] != 10 {
+            return err(DrainError.Protocol)
+        }
+        _ = try list_push(inout out_args, ArgSpan { off: data_start, len: blen }) else DrainError.Oom
+        pos = cr_pos + 2
+        i = i + 1
+    }
+    return ok(ParseRes { consumed: pos -% start, argc: argc })
+}
+
+fn parse_inline[r](
+    raw: Slice(r),
+    start: Int,
+    out_args: inout List(ArgSpan)
+) -> Result(ParseRes, DrainError) {
+    let n = slice_len(raw)
+    if start < 0 or start >= n {
+        return err(DrainError.Incomplete)
+    }
+    let lf = find_lf(raw, start)
+    if lf < start or lf >= n {
+        if n - start > 65536 {
+            return err(DrainError.Protocol)
+        }
+        return err(DrainError.Incomplete)
+    }
+    var end = lf
+    if end > start and raw[end - 1] == 13 {
+        end = end - 1
+    }
+    if end < start or end > n {
+        return err(DrainError.Protocol)
+    }
+    var pos = start
+    var argc = 0
+    while pos < end {
+        while pos < end and (raw[pos] == 32 or raw[pos] == 9) {
+            pos = pos + 1
+        }
+        if pos >= end {
+            break
+        }
+        let tok_start = pos
+        while pos < end and raw[pos] != 32 and raw[pos] != 9 {
+            pos = pos + 1
+        }
+        _ = try list_push(inout out_args, ArgSpan { off: tok_start, len: pos - tok_start }) else DrainError.Oom
+        argc = argc +% 1
+    }
+    return ok(ParseRes { consumed: (lf + 1) - start, argc: argc })
+}
+
+pub fn parse_command[r](
+    raw: Slice(r),
+    start: Int,
+    out_args: inout List(ArgSpan)
+) -> Result(ParseRes, DrainError) {
+    list_clear(inout out_args)
+    let n = slice_len(raw)
+    if start >= n or start < 0 {
+        return err(DrainError.Incomplete)
+    }
+    if raw[start] == '*' {
+        return parse_resp_array(raw, start, inout out_args)
+    }
+    return parse_inline(raw, start, inout out_args)
+}
+
+pub fn write_simple(out: inout ByteBuf, msg: Slice(static)) -> Result(Unit, DrainError) {
+    try buf_push_byte(inout out, '+') else DrainError.Oom
+    try buf_append_slice(inout out, msg) else DrainError.Oom
+    try buf_append_bytes(inout out, "\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_ok(out: inout ByteBuf) -> Result(Unit, DrainError) {
+    try buf_append_bytes(inout out, "+OK\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_pong(out: inout ByteBuf) -> Result(Unit, DrainError) {
+    try buf_append_bytes(inout out, "+PONG\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_err(out: inout ByteBuf, msg: Slice(static)) -> Result(Unit, DrainError) {
+    try buf_push_byte(inout out, '-') else DrainError.Oom
+    try buf_append_slice(inout out, msg) else DrainError.Oom
+    try buf_append_bytes(inout out, "\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_int(out: inout ByteBuf, n: Int) -> Result(Unit, DrainError) {
+    try buf_push_byte(inout out, ':') else DrainError.Oom
+    try buf_append_int(inout out, n) else DrainError.Oom
+    try buf_append_bytes(inout out, "\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_null(out: inout ByteBuf) -> Result(Unit, DrainError) {
+    try buf_append_bytes(inout out, "$-1\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_bulk_slice[r](out: inout ByteBuf, data: Slice(r)) -> Result(Unit, DrainError) {
+    try buf_push_byte(inout out, '$') else DrainError.Oom
+    try buf_append_int(inout out, slice_len(data)) else DrainError.Oom
+    try buf_append_bytes(inout out, "\r\n") else DrainError.Oom
+    try buf_append_slice(inout out, data) else DrainError.Oom
+    try buf_append_bytes(inout out, "\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_bulk_bytes(out: inout ByteBuf, data: read Bytes) -> Result(Unit, DrainError) {
+    try buf_push_byte(inout out, '$') else DrainError.Oom
+    try buf_append_int(inout out, bytes_len(read data)) else DrainError.Oom
+    try buf_append_bytes(inout out, "\r\n") else DrainError.Oom
+    try buf_append_bytes(inout out, read data) else DrainError.Oom
+    try buf_append_bytes(inout out, "\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn write_array_header(out: inout ByteBuf, count: Int) -> Result(Unit, DrainError) {
+    try buf_push_byte(inout out, '*') else DrainError.Oom
+    try buf_append_int(inout out, count) else DrainError.Oom
+    try buf_append_bytes(inout out, "\r\n") else DrainError.Oom
+    return ok(())
+}
+
+pub fn encode_cmd_1(out: inout ByteBuf, c0: Slice(static)) -> Result(Unit, DrainError) {
+    try write_array_header(inout out, 1)
+    try write_bulk_slice(inout out, c0)
+    return ok(())
+}
+
+pub fn encode_cmd_2(
+    out: inout ByteBuf,
+    c0: Slice(static),
+    a1: read Bytes
+) -> Result(Unit, DrainError) {
+    try write_array_header(inout out, 2)
+    try write_bulk_slice(inout out, c0)
+    try write_bulk_bytes(inout out, read a1)
+    return ok(())
+}
+
+pub fn encode_cmd_3(
+    out: inout ByteBuf,
+    c0: Slice(static),
+    a1: read Bytes,
+    a2: read Bytes
+) -> Result(Unit, DrainError) {
+    try write_array_header(inout out, 3)
+    try write_bulk_slice(inout out, c0)
+    try write_bulk_bytes(inout out, read a1)
+    try write_bulk_bytes(inout out, read a2)
+    return ok(())
+}
+
+pub fn encode_cmd_3_int(
+    out: inout ByteBuf,
+    c0: Slice(static),
+    a1: read Bytes,
+    n: Int
+) -> Result(Unit, DrainError) {
+    with var nb = try buf_new(32) else DrainError.Oom {
+        try buf_append_int(inout nb, n) else DrainError.Oom
+        let sl = try buf_slice(read nb, 0, buf_len(read nb)) else DrainError.Oom
+        try write_array_header(inout out, 3)
+        try write_bulk_slice(inout out, c0)
+        try write_bulk_bytes(inout out, read a1)
+        try write_bulk_slice(inout out, sl)
+    } close buf_free(take nb)
+    return ok(())
+}
+
+test "resp parses pipelined arrays, binary bulk strings, partial frames, and inline commands" {
+    let wire = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$6\r\na\r\nb\nc\r\nPING hello\r\n*2\r\n$3\r\nGET\r\n$2\r\nk"
+    let sl = try bytes_slice(read wire, 0, bytes_len(read wire)) else 1
+    with var args = try list_new(ArgSpan, 8) else 2 {
+        let r1 = try parse_command(sl, 0, inout args) else 3
+        expect_eq(r1.argc, 3)
+        let a2 = try list_get(read args, 2) else 4
+        expect_eq(a2.len, 6)
+        let s2 = try arg_slice(sl, a2) else 4
+        expect(slice_eq(s2, str_slice("a\r\nb\nc")))
+        let r2 = try parse_command(sl, r1.consumed, inout args) else 5
+        expect_eq(r2.argc, 2)
+        let b1 = try list_get(read args, 1) else 6
+        let sb1 = try arg_slice(sl, b1) else 6
+        expect(slice_eq(sb1, str_slice("hello")))
+        match parse_command(sl, r1.consumed +% r2.consumed, inout args) {
+            ok(_) => {
+                expect(false)
+            }
+            err(e) => {
+                expect(Eq.eq(read e, read DrainError.Incomplete))
+            }
+        }
+    } close list_free(take args)
+}
