@@ -103,6 +103,17 @@ pub fn matches[rp, rs](pattern: Slice(rp), text: Slice(rs)) -> Bool {
     return match_at(pattern, 0, text, 0, 0)
 }
 
+pub fn match_bytes[rp](pattern: Slice(rp), text: read Bytes) -> Bool {
+    match bytes_slice(read text, 0, bytes_len(read text)) {
+        ok(tsl) => {
+            return matches(pattern, tsl)
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
 test "glob matches wildcards, char classes, ranges, negation, and escapes" {
     expect(matches(str_slice("*"), str_slice("anything")))
     expect(matches(str_slice("user:*:session"), str_slice("user:42:session")))

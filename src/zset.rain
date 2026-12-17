@@ -3,6 +3,7 @@ module ZSet
 import std.Str
 import std.Sort
 import Types
+import Glob
 import Resp
 
 pub linear struct ZSetStore {
@@ -369,7 +370,14 @@ pub fn is_zset_cmd[r](cmd: Slice(r)) -> Bool {
     Str.eq_ci(cmd, str_slice("ZRANGE")) or
     Str.eq_ci(cmd, str_slice("ZREVRANGE")) or
     Str.eq_ci(cmd, str_slice("ZRANGEBYSCORE")) or
-    Str.eq_ci(cmd, str_slice("ZCOUNT"))
+    Str.eq_ci(cmd, str_slice("ZCOUNT")) or
+    Str.eq_ci(cmd, str_slice("ZSCAN"))
+}
+
+pub fn is_write_cmd[r](cmd: Slice(r)) -> Bool {
+    return Str.eq_ci(cmd, str_slice("ZADD")) or
+    Str.eq_ci(cmd, str_slice("ZREM")) or
+    Str.eq_ci(cmd, str_slice("ZINCRBY"))
 }
 
 fn cmd_zadd[r](
@@ -770,6 +778,59 @@ fn cmd_zrangebyscore_or_count[r](
     return ok(())
 }
 
+fn cmd_zscan[r](
+    z: read ZSetStore,
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    out: inout ByteBuf
+) -> Result(Unit, DrainError) {
+    let opts = try Resp.parse_scan_opts(raw, read args, 2, false, inout out)
+    if not opts.ok_flag {
+        return ok(())
+    }
+    let ksl = try Resp.arg_slice(raw, try list_get(read args, 1) else DrainError.Oom)
+    with var items = try list_new(ZEntry, 16) else DrainError.Oom {
+        try collect_sorted(read z, ksl, inout items)
+        let total = list_len(read items)
+        var end = opts.cursor +% opts.count
+        var next_cur = end
+        if end >= total {
+            end = total
+            next_cur = 0
+        }
+        with var matched = try list_new(ZEntry, 16) else DrainError.Oom {
+            var k = opts.cursor
+            while k < end {
+                let it = try list_get(read items, k) else DrainError.Oom
+                var ok_m = true
+                if opts.has_pat {
+                    let psl = try Resp.arg_slice(raw, try list_get(read args, opts.pat_idx) else DrainError.Oom)
+                    ok_m = Glob.match_bytes(psl, read it.member)
+                }
+                if ok_m {
+                    _ = try list_push(inout matched, it) else DrainError.Oom
+                }
+                k = k +% 1
+            }
+            try Resp.write_scan_cursor(inout out, next_cur)
+            let mn = list_len(read matched)
+            try Resp.write_array_header(inout out, mn *% 2)
+            var j = 0
+            while j < mn {
+                let it = try list_get(read matched, j) else DrainError.Oom
+                try Resp.write_bulk_bytes(inout out, read it.member)
+                with var fb = try buf_new(32) else DrainError.Oom {
+                    try Resp.format_float_trim(it.score, inout fb)
+                    let fsl = try buf_slice(read fb, 0, buf_len(read fb)) else DrainError.Oom
+                    try Resp.write_bulk_slice(inout out, fsl)
+                } close buf_free(take fb)
+                j = j +% 1
+            }
+        } close list_free(take matched)
+    } close list_free(take items)
+    return ok(())
+}
+
 pub fn dispatch[r](
     z: inout ZSetStore,
     cmd: Slice(r),
@@ -854,6 +915,10 @@ pub fn dispatch[r](
         try cmd_zrangebyscore_or_count(read z, raw, read args, inout out, true)
         return ok(true)
     }
+    if Str.eq_ci(cmd, str_slice("ZSCAN")) {
+        try cmd_zscan(read z, raw, read args, inout out)
+        return ok(true)
+    }
     return ok(false)
 }
 
@@ -878,6 +943,12 @@ test "zset store handles ZADD, ZSCORE, ZINCRBY, ZRANK, ZRANGE, ZCOUNT" {
                     _ = try Resp.parse_command(s3, 0, inout args) else 13
                     expect(try dispatch(inout z, str_slice("ZCOUNT"), s3, read args, inout out, inout aof, false) else 14)
                     expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 15, str_slice(":1\r\n")))
+                    buf_clear(inout out)
+                    let c4 = "ZSCAN lb 0 MATCH a* COUNT 2\r\n"
+                    let s4 = try bytes_slice(read c4, 0, bytes_len(read c4)) else 16
+                    _ = try Resp.parse_command(s4, 0, inout args) else 17
+                    expect(try dispatch(inout z, str_slice("ZSCAN"), s4, read args, inout out, inout aof, false) else 18)
+                    expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)) else 19, str_slice("*2\r\n$1\r\n2\r\n*4\r\n$5\r\naaron\r\n$2\r\n10\r\n$5\r\nalice\r\n$2\r\n10\r\n")))
                 } close list_free(take args)
             } close buf_free(take aof)
         } close buf_free(take out)

@@ -225,6 +225,16 @@ pub fn is_list_cmd[r](cmd: Slice(r)) -> Bool {
     Str.eq_ci(cmd, str_slice("LTRIM"))
 }
 
+pub fn is_write_cmd[r](cmd: Slice(r)) -> Bool {
+    return Str.eq_ci(cmd, str_slice("LPUSH")) or
+    Str.eq_ci(cmd, str_slice("RPUSH")) or
+    Str.eq_ci(cmd, str_slice("LPOP")) or
+    Str.eq_ci(cmd, str_slice("RPOP")) or
+    Str.eq_ci(cmd, str_slice("LSET")) or
+    Str.eq_ci(cmd, str_slice("LREM")) or
+    Str.eq_ci(cmd, str_slice("LTRIM"))
+}
+
 fn cmd_push[r](
     l: inout ListStore,
     raw: Slice(r),

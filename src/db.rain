@@ -15,7 +15,52 @@ pub linear struct Db {
     lists: ListStore,
     sets: SetStore,
     zsets: ZSetStore,
+    watch_counts: Map(Bytes, Int),
+    watch_versions: Map(Bytes, Int),
+    version_seq: Int,
+    flush_epoch: Int,
     list_version: Int
+}
+
+fn make_db_watch(
+    kt: take Map(Bytes, Int),
+    ex: take Map(Bytes, Int),
+    st: take Map(Bytes, Bytes),
+    hs: take HashStore,
+    ls: take ListStore,
+    ss: take SetStore,
+    zs: take ZSetStore
+) -> Result(Db, DrainError) {
+    match map_new(Bytes, Int, 16) {
+        ok(wc) => {
+            match map_new(Bytes, Int, 16) {
+                ok(wv) => {
+                    return ok(Db { key_types: kt, expires: ex, strings: st, hashes: hs, lists: ls, sets: ss, zsets: zs, watch_counts: wc, watch_versions: wv, version_seq: 0, flush_epoch: 0, list_version: 0 })
+                }
+                err(_) => {
+                    map_free(take wc)
+                    map_free(take kt)
+                    map_free(take ex)
+                    map_free(take st)
+                    RHash.free_store(take hs)
+                    RList.free_store(take ls)
+                    RSet.free_store(take ss)
+                    ZSet.free_store(take zs)
+                    return err(DrainError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            map_free(take kt)
+            map_free(take ex)
+            map_free(take st)
+            RHash.free_store(take hs)
+            RList.free_store(take ls)
+            RSet.free_store(take ss)
+            ZSet.free_store(take zs)
+            return err(DrainError.Oom)
+        }
+    }
 }
 
 fn make_db_tail(
@@ -29,7 +74,7 @@ fn make_db_tail(
         ok(ss) => {
             match ZSet.make() {
                 ok(zs) => {
-                    return ok(Db { key_types: kt, expires: ex, strings: st, hashes: hs, lists: ls, sets: ss, zsets: zs, list_version: 0 })
+                    return make_db_watch(take kt, take ex, take st, take hs, take ls, take ss, take zs)
                 }
                 err(e) => {
                     map_free(take kt)
@@ -97,7 +142,7 @@ pub fn make_db() -> Result(Db, DrainError) {
 }
 
 pub fn close_db(db: take Db) -> Unit {
-    let Db { key_types: kt, expires: ex, strings: st, hashes: hs, lists: ls, sets: ss, zsets: zs, list_version: _ } = db
+    let Db { key_types: kt, expires: ex, strings: st, hashes: hs, lists: ls, sets: ss, zsets: zs, watch_counts: wc, watch_versions: wv, version_seq: _, flush_epoch: _, list_version: _ } = db
     map_free(take kt)
     map_free(take ex)
     map_free(take st)
@@ -105,6 +150,99 @@ pub fn close_db(db: take Db) -> Unit {
     RList.free_store(take ls)
     RSet.free_store(take ss)
     ZSet.free_store(take zs)
+    map_free(take wc)
+    map_free(take wv)
+}
+
+pub fn watch_epoch(db: read Db) -> Int {
+    return db.flush_epoch
+}
+
+pub fn watch_active_count(db: read Db) -> Int {
+    return map_len(read db.watch_counts)
+}
+
+fn touch_key_bytes(db: inout Db, key: read Bytes) -> Unit {
+    if map_len(read db.watch_counts) == 0 {
+        return ()
+    }
+    if map_has(read db.watch_counts, read key) {
+        db.version_seq = db.version_seq +% 1
+        _ = map_put(inout db.watch_versions, read key, db.version_seq)
+    }
+}
+
+fn touch_key_slice[r](db: inout Db, ksl: Slice(r)) -> Unit {
+    if map_len(read db.watch_counts) == 0 {
+        return ()
+    }
+    if map_has_slice(read db.watch_counts, ksl) {
+        match bytes_from_slice(ksl) {
+            ok(kb) => {
+                touch_key_bytes(inout db, read kb)
+            }
+            err(_) => {
+            }
+        }
+    }
+}
+
+pub fn watch_key(db: inout Db, key: read Bytes) -> Result(Int, DrainError) {
+    match map_get(read db.watch_counts, read key) {
+        ok(cnt) => {
+            _ = try map_put(inout db.watch_counts, read key, cnt +% 1) else DrainError.Oom
+            match map_get(read db.watch_versions, read key) {
+                ok(ver) => {
+                    return ok(ver)
+                }
+                err(_) => {
+                    db.version_seq = db.version_seq +% 1
+                    _ = try map_put(inout db.watch_versions, read key, db.version_seq) else DrainError.Oom
+                    return ok(db.version_seq)
+                }
+            }
+        }
+        err(_) => {
+            db.version_seq = db.version_seq +% 1
+            let ver = db.version_seq
+            _ = try map_put(inout db.watch_versions, read key, ver) else DrainError.Oom
+            match map_put(inout db.watch_counts, read key, 1) {
+                ok(_) => {
+                    return ok(ver)
+                }
+                err(_) => {
+                    _ = map_remove(inout db.watch_versions, read key)
+                    return err(DrainError.Oom)
+                }
+            }
+        }
+    }
+}
+
+pub fn unwatch_key(db: inout Db, key: read Bytes) -> Unit {
+    match map_get(read db.watch_counts, read key) {
+        ok(cnt) => {
+            if cnt <= 1 {
+                _ = map_remove(inout db.watch_counts, read key)
+                _ = map_remove(inout db.watch_versions, read key)
+            } else {
+                _ = map_put(inout db.watch_counts, read key, cnt -% 1)
+            }
+        }
+        err(_) => {
+        }
+    }
+}
+
+pub fn watch_key_matches(db: read Db, key: read Bytes, snap_ver: Int) -> Bool {
+    match map_get(read db.watch_versions, read key) {
+        ok(cur) => {
+            return cur == snap_ver
+        }
+        err(_) => {
+            return false
+        }
+    }
 }
 
 pub fn key_count(db: read Db) -> Int {
@@ -155,6 +293,7 @@ pub fn set_string_raw(db: inout Db, key: read Bytes, val: read Bytes) -> Result(
     }
     _ = try map_put(inout db.strings, read key, read val) else DrainError.Oom
     _ = try map_put(inout db.key_types, read key, KEY_STRING) else DrainError.Oom
+    touch_key_bytes(inout db, read key)
     return ok(())
 }
 
@@ -168,11 +307,16 @@ pub fn get_expire_bytes(db: read Db, key: read Bytes) -> Result(Int, Int) {
 
 pub fn set_expire(db: inout Db, key: read Bytes, exp_ms: Int) -> Result(Unit, DrainError) {
     _ = try map_put(inout db.expires, read key, exp_ms) else DrainError.Oom
+    touch_key_bytes(inout db, read key)
     return ok(())
 }
 
 pub fn remove_expire(db: inout Db, key: read Bytes) -> Bool {
-    return is_ok(map_remove(inout db.expires, read key))
+    if is_ok(map_remove(inout db.expires, read key)) {
+        touch_key_bytes(inout db, read key)
+        return true
+    }
+    return false
 }
 
 pub fn del_key_bytes(db: inout Db, key: read Bytes) -> Result(Bool, DrainError) {
@@ -190,6 +334,7 @@ pub fn del_key_bytes(db: inout Db, key: read Bytes) -> Result(Bool, DrainError) 
             } else if kt == KEY_ZSET {
                 try ZSet.del_key(inout db.zsets, read key)
             }
+            touch_key_bytes(inout db, read key)
             return ok(true)
         }
         err(_) => {
@@ -285,6 +430,7 @@ pub fn pop_list_one(
         _ = map_remove(inout db.key_types, read key)
         _ = map_remove(inout db.expires, read key)
     }
+    touch_key_bytes(inout db, read key)
     return ok(val)
 }
 
@@ -326,6 +472,9 @@ pub fn exec_data_cmd[r](
         }
         _ = try RHash.dispatch(inout db.hashes, cmd, raw, read args, inout out, inout aof, aof_en)
         try sync_key_presence(inout db, ksl, KEY_HASH, RHash.has_key(read db.hashes, ksl))
+        if RHash.is_write_cmd(cmd) {
+            touch_key_slice(inout db, ksl)
+        }
         return ok(true)
     }
     if RList.is_list_cmd(cmd) {
@@ -341,7 +490,10 @@ pub fn exec_data_cmd[r](
         }
         _ = try RList.dispatch(inout db.lists, cmd, raw, read args, inout out, inout aof, aof_en)
         try sync_key_presence(inout db, ksl, KEY_LIST, RList.has_key(read db.lists, ksl))
-        db.list_version = db.list_version +% 1
+        if RList.is_write_cmd(cmd) {
+            db.list_version = db.list_version +% 1
+            touch_key_slice(inout db, ksl)
+        }
         return ok(true)
     }
     if RSet.is_set_cmd(cmd) {
@@ -371,6 +523,9 @@ pub fn exec_data_cmd[r](
         }
         _ = try RSet.dispatch(inout db.sets, cmd, raw, read args, inout out, inout aof, aof_en)
         try sync_key_presence(inout db, ksl, KEY_SET, RSet.has_key(read db.sets, ksl))
+        if RSet.is_write_cmd(cmd) {
+            touch_key_slice(inout db, ksl)
+        }
         return ok(true)
     }
     if ZSet.is_zset_cmd(cmd) {
@@ -386,6 +541,9 @@ pub fn exec_data_cmd[r](
         }
         _ = try ZSet.dispatch(inout db.zsets, cmd, raw, read args, inout out, inout aof, aof_en)
         try sync_key_presence(inout db, ksl, KEY_ZSET, ZSet.has_key(read db.zsets, ksl))
+        if ZSet.is_write_cmd(cmd) {
+            touch_key_slice(inout db, ksl)
+        }
         return ok(true)
     }
     return ok(false)
@@ -439,6 +597,8 @@ pub fn rename_key(
     } else if kt == KEY_ZSET {
         try ZSet.rename_key(inout db.zsets, read old_k, read new_k)
     }
+    touch_key_bytes(inout db, read old_k)
+    touch_key_bytes(inout db, read new_k)
     return ok(true)
 }
 
@@ -450,6 +610,7 @@ pub fn flush_db(db: inout Db) -> Unit {
     RList.clear(inout db.lists)
     RSet.clear(inout db.sets)
     ZSet.clear(inout db.zsets)
+    db.flush_epoch = db.flush_epoch +% 1
 }
 
 pub fn sweep_expired(db: inout Db, now_ms: Int) -> Result(Int, DrainError) {
@@ -536,4 +697,24 @@ pub fn snapshot_aof(
         }
     } close list_free(take keys)
     return ok(())
+}
+
+test "db watch refcounts, mutation version bumps, and flush epoch invalidation" {
+    with var db = try make_db() else 1 {
+        let k = "acct:1"
+        let v1 = try watch_key(inout db, read k) else 2
+        let v1_dup = try watch_key(inout db, read k) else 3
+        expect_eq(v1, v1_dup)
+        expect_eq(watch_active_count(read db), 1)
+        expect(watch_key_matches(read db, read k, v1))
+        try set_string_raw(inout db, read k, "100") else 4
+        expect(not watch_key_matches(read db, read k, v1))
+        let e0 = watch_epoch(read db)
+        flush_db(inout db)
+        expect(watch_epoch(read db) != e0)
+        unwatch_key(inout db, read k)
+        expect_eq(watch_active_count(read db), 1)
+        unwatch_key(inout db, read k)
+        expect_eq(watch_active_count(read db), 0)
+    } close close_db(take db)
 }

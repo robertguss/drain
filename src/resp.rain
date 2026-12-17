@@ -13,6 +13,16 @@ pub value struct ParseRes {
     argc: Int
 }
 
+pub value struct ScanOpts {
+    ok_flag: Bool,
+    cursor: Int,
+    count: Int,
+    has_pat: Bool,
+    pat_idx: Int,
+    has_type: Bool,
+    want_type: Int
+}
+
 const RESP_MAX_ARGS: Int = 1048576
 const RESP_MAX_BULK: Int = 16777216
 
@@ -372,6 +382,112 @@ pub fn encode_cmd_3_int(
         try write_bulk_bytes(inout out, read a1)
         try write_bulk_slice(inout out, sl)
     } close buf_free(take nb)
+    return ok(())
+}
+
+pub fn encode_pair_int(out: inout ByteBuf, a1: read Bytes, n: Int) -> Result(Unit, DrainError) {
+    with var nb = try buf_new(32) else DrainError.Oom {
+        try buf_append_int(inout nb, n) else DrainError.Oom
+        let sl = try buf_slice(read nb, 0, buf_len(read nb)) else DrainError.Oom
+        try write_array_header(inout out, 2)
+        try write_bulk_bytes(inout out, read a1)
+        try write_bulk_slice(inout out, sl)
+    } close buf_free(take nb)
+    return ok(())
+}
+
+pub fn parse_scan_opts[r](
+    raw: Slice(r),
+    args: read List(ArgSpan),
+    cur_idx: Int,
+    allow_type: Bool,
+    out: inout ByteBuf
+) -> Result(ScanOpts, DrainError) {
+    let bad = ScanOpts { ok_flag: false, cursor: 0, count: 10, has_pat: false, pat_idx: 0, has_type: false, want_type: 0 }
+    let argc = list_len(read args)
+    if argc <= cur_idx {
+        try write_err(inout out, str_slice("ERR wrong number of arguments for scan command"))
+        return ok(bad)
+    }
+    let csl = try arg_slice(raw, try list_get(read args, cur_idx) else DrainError.Oom)
+    var cursor = 0
+    match slice_parse_int(csl) {
+        ok(v) => {
+            if v < 0 {
+                try write_err(inout out, str_slice("ERR invalid cursor"))
+                return ok(bad)
+            }
+            cursor = v
+        }
+        err(_) => {
+            try write_err(inout out, str_slice("ERR invalid cursor"))
+            return ok(bad)
+        }
+    }
+    var count = 10
+    var has_pat = false
+    var pat_idx = 0
+    var has_type = false
+    var want_type = -1
+    var i = cur_idx +% 1
+    while i < argc {
+        let opt = try arg_slice(raw, try list_get(read args, i) else DrainError.Oom)
+        if i +% 1 >= argc {
+            try write_err(inout out, str_slice("ERR syntax error"))
+            return ok(bad)
+        }
+        if Str.eq_ci(opt, str_slice("MATCH")) {
+            has_pat = true
+            pat_idx = i +% 1
+            i = i +% 2
+        } else if Str.eq_ci(opt, str_slice("COUNT")) {
+            let nsl = try arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Oom)
+            match slice_parse_int(nsl) {
+                ok(v) => {
+                    if v <= 0 {
+                        try write_err(inout out, str_slice("ERR syntax error"))
+                        return ok(bad)
+                    }
+                    count = v
+                }
+                err(_) => {
+                    try write_err(inout out, str_slice("ERR value is not an integer or out of range"))
+                    return ok(bad)
+                }
+            }
+            i = i +% 2
+        } else if allow_type and Str.eq_ci(opt, str_slice("TYPE")) {
+            let tsl = try arg_slice(raw, try list_get(read args, i +% 1) else DrainError.Oom)
+            has_type = true
+            if Str.eq_ci(tsl, str_slice("string")) {
+                want_type = KEY_STRING
+            } else if Str.eq_ci(tsl, str_slice("hash")) {
+                want_type = KEY_HASH
+            } else if Str.eq_ci(tsl, str_slice("list")) {
+                want_type = KEY_LIST
+            } else if Str.eq_ci(tsl, str_slice("set")) {
+                want_type = KEY_SET
+            } else if Str.eq_ci(tsl, str_slice("zset")) {
+                want_type = KEY_ZSET
+            } else {
+                want_type = -1
+            }
+            i = i +% 2
+        } else {
+            try write_err(inout out, str_slice("ERR syntax error"))
+            return ok(bad)
+        }
+    }
+    return ok(ScanOpts { ok_flag: true, cursor: cursor, count: count, has_pat: has_pat, pat_idx: pat_idx, has_type: has_type, want_type: want_type })
+}
+
+pub fn write_scan_cursor(out: inout ByteBuf, next_cur: Int) -> Result(Unit, DrainError) {
+    try write_array_header(inout out, 2)
+    with var cb = try buf_new(24) else DrainError.Oom {
+        try buf_append_int(inout cb, next_cur) else DrainError.Oom
+        let ncs = try buf_slice(read cb, 0, buf_len(read cb)) else DrainError.Oom
+        try write_bulk_slice(inout out, ncs)
+    } close buf_free(take cb)
     return ok(())
 }
 

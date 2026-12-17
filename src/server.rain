@@ -28,6 +28,10 @@ struct BatchOut {
     in_multi: Bool,
     multi_count: Int,
     multi_wire: Bytes,
+    watch_count: Int,
+    watch_epoch: Int,
+    watch_dirty: Bool,
+    watch_wire: Bytes,
     sub_count: Int,
     block_active: Bool,
     block_left: Bool,
@@ -58,6 +62,10 @@ fn empty_batch(
     in_multi: Bool,
     multi_count: Int,
     multi_wire_in: read Bytes,
+    watch_count: Int,
+    watch_epoch: Int,
+    watch_dirty: Bool,
+    watch_wire_in: read Bytes,
     sub_count: Int
 ) -> BatchOut {
     var cn = ""
@@ -76,7 +84,166 @@ fn empty_batch(
         err(_) => {
         }
     }
-    return BatchOut { reply: "", consumed: 0, wait_seq: 0, auth_ok: auth_ok, client_name: cn, want_quit: false, proto_err: false, oom: oom, in_multi: in_multi, multi_count: multi_count, multi_wire: mw, sub_count: sub_count, block_active: false, block_left: true, block_timeout_ms: 0, block_keys_wire: "" }
+    var ww = ""
+    match bytes_clone(read watch_wire_in) {
+        ok(b) => {
+            ww = b
+        }
+        err(_) => {
+        }
+    }
+    return BatchOut { reply: "", consumed: 0, wait_seq: 0, auth_ok: auth_ok, client_name: cn, want_quit: false, proto_err: false, oom: oom, in_multi: in_multi, multi_count: multi_count, multi_wire: mw, watch_count: watch_count, watch_epoch: watch_epoch, watch_dirty: watch_dirty, watch_wire: ww, sub_count: sub_count, block_active: false, block_left: true, block_timeout_ms: 0, block_keys_wire: "" }
+}
+
+fn watch_buf_has[r](wq: read ByteBuf, ksl: Slice(r)) -> Result(Bool, DrainError) {
+    let wn = buf_len(read wq)
+    if wn == 0 {
+        return ok(false)
+    }
+    let wsl = try buf_slice(read wq, 0, wn) else DrainError.Oom
+    with var wargs = try list_new(ArgSpan, 4) else DrainError.Oom {
+        var pos = 0
+        while pos < wn {
+            match Resp.parse_command(wsl, pos, inout wargs) {
+                ok(pr) => {
+                    if pr.argc >= 2 {
+                        let esl = try Resp.arg_slice(wsl, try list_get(read wargs, 0) else DrainError.Oom)
+                        if slice_eq(esl, ksl) {
+                            return ok(true)
+                        }
+                    }
+                    pos = pos +% pr.consumed
+                }
+                err(_) => {
+                    break
+                }
+            }
+        }
+    } close list_free(take wargs)
+    return ok(false)
+}
+
+fn check_watches_valid(
+    db: inout Db,
+    wq: read ByteBuf,
+    now_ms: Int
+) -> Result(Bool, DrainError) {
+    let wn = buf_len(read wq)
+    if wn == 0 {
+        return ok(true)
+    }
+    let wsl = try buf_slice(read wq, 0, wn) else DrainError.Oom
+    with var wargs = try list_new(ArgSpan, 4) else DrainError.Oom {
+        var pos = 0
+        while pos < wn {
+            match Resp.parse_command(wsl, pos, inout wargs) {
+                ok(pr) => {
+                    if pr.argc >= 2 {
+                        let esl = try Resp.arg_slice(wsl, try list_get(read wargs, 0) else DrainError.Oom)
+                        let vsl = try Resp.arg_slice(wsl, try list_get(read wargs, 1) else DrainError.Oom)
+                        _ = try Db.key_type_live(inout db, esl, now_ms)
+                        let kb = try bytes_from_slice(esl) else DrainError.Oom
+                        match slice_parse_int(vsl) {
+                            ok(snap_ver) => {
+                                if not Db.watch_key_matches(read db, read kb, snap_ver) {
+                                    return ok(false)
+                                }
+                            }
+                            err(_) => {
+                                return ok(false)
+                            }
+                        }
+                    }
+                    pos = pos +% pr.consumed
+                }
+                err(_) => {
+                    break
+                }
+            }
+        }
+    } close list_free(take wargs)
+    return ok(true)
+}
+
+fn clear_watch_wire_slice[r](db: inout Db, wsl: Slice(r)) -> Unit {
+    let wn = slice_len(wsl)
+    if wn == 0 {
+        return ()
+    }
+    match list_new(ArgSpan, 4) {
+        ok(wa_init) => {
+            var wargs = wa_init
+            defer list_free(take wargs)
+            var pos = 0
+            while pos < wn {
+                match Resp.parse_command(wsl, pos, inout wargs) {
+                    ok(pr) => {
+                        if pr.argc >= 1 {
+                            match list_get(read wargs, 0) {
+                                ok(sp) => {
+                                    match Resp.arg_slice(wsl, sp) {
+                                        ok(esl) => {
+                                            match bytes_from_slice(esl) {
+                                                ok(kb) => {
+                                                    Db.unwatch_key(inout db, read kb)
+                                                }
+                                                err(_) => {
+                                                }
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        pos = pos +% pr.consumed
+                    }
+                    err(_) => {
+                        break
+                    }
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+}
+
+fn clear_watch_buf(
+    db: inout Db,
+    wq: inout ByteBuf,
+    watch_count: inout Int,
+    watch_dirty: inout Bool
+) -> Unit {
+    let wn = buf_len(read wq)
+    if wn > 0 {
+        match buf_slice(read wq, 0, wn) {
+            ok(wsl) => {
+                clear_watch_wire_slice(inout db, wsl)
+            }
+            err(_) => {
+            }
+        }
+        buf_clear(inout wq)
+    }
+    watch_count = 0
+    watch_dirty = false
+}
+
+fn clear_watch_bytes(db: inout Db, wwire: read Bytes) -> Unit {
+    let wn = bytes_len(read wwire)
+    if wn > 0 {
+        match bytes_slice(read wwire, 0, wn) {
+            ok(wsl) => {
+                clear_watch_wire_slice(inout db, wsl)
+            }
+            err(_) => {
+            }
+        }
+    }
 }
 
 fn any_block_key_ready(db: read Db, keys_wire: read Bytes, now_ms: Int) -> Bool {
@@ -314,6 +481,10 @@ fn exec_batch_in_when(
     multi_wire_in: read Bytes,
     in_multi_in: Bool,
     multi_count_in: Int,
+    watch_wire_in: read Bytes,
+    watch_count_in: Int,
+    watch_epoch_in: Int,
+    watch_dirty_in: Bool,
     sub_count_in: Int,
     now_ms: Int,
     auth_in: Bool,
@@ -327,6 +498,9 @@ fn exec_batch_in_when(
     var cname = try bytes_clone(read cname_in) else DrainError.Oom
     var in_multi = in_multi_in
     var multi_count = multi_count_in
+    var watch_count = watch_count_in
+    var watch_epoch = watch_epoch_in
+    var watch_dirty = watch_dirty_in
     var sub_count = sub_count_in
     var want_quit = false
     var want_rewrite = false
@@ -337,48 +511,170 @@ fn exec_batch_in_when(
     var block_keys_wire = ""
     var pos = 0
     var wait_seq = 0
-    with var multi_q = try buf_new(bytes_len(read multi_wire_in) +% 64) else DrainError.Oom {
-        if bytes_len(read multi_wire_in) > 0 {
-            try buf_append_bytes(inout multi_q, read multi_wire_in) else DrainError.Oom
+    with var watch_q = try buf_new(bytes_len(read watch_wire_in) +% 64) else DrainError.Oom {
+        if bytes_len(read watch_wire_in) > 0 {
+            try buf_append_bytes(inout watch_q, read watch_wire_in) else DrainError.Oom
         }
-        with var args = try list_new(ArgSpan, 8) else DrainError.Oom {
-            with var tx = try buf_new(256) else DrainError.Oom {
-                with var laof = try buf_new(128) else DrainError.Oom {
-                    while pos < n and not want_quit and not block_active {
-                        match Resp.parse_command(sl, pos, inout args) {
-                            ok(pr) => {
-                                if pr.argc > 0 {
-                                    stats.total_cmds = stats.total_cmds +% 1
-                                    let cmd = try Resp.arg_slice(sl, try list_get(read args, 0) else DrainError.Oom)
-                                    let authed = bytes_len(read requirepass) == 0 or auth_ok
-                                    if authed and Str.eq_ci(cmd, str_slice("MULTI")) {
-                                        if in_multi {
-                                            try Resp.write_err(inout tx, str_slice("ERR MULTI calls can not be nested"))
-                                        } else {
-                                            in_multi = true
-                                            multi_count = 0
-                                            buf_clear(inout multi_q)
+        with var multi_q = try buf_new(bytes_len(read multi_wire_in) +% 64) else DrainError.Oom {
+            if bytes_len(read multi_wire_in) > 0 {
+                try buf_append_bytes(inout multi_q, read multi_wire_in) else DrainError.Oom
+            }
+            with var args = try list_new(ArgSpan, 8) else DrainError.Oom {
+                with var tx = try buf_new(256) else DrainError.Oom {
+                    with var laof = try buf_new(128) else DrainError.Oom {
+                        while pos < n and not want_quit and not block_active {
+                            match Resp.parse_command(sl, pos, inout args) {
+                                ok(pr) => {
+                                    if pr.argc > 0 {
+                                        stats.total_cmds = stats.total_cmds +% 1
+                                        let cmd = try Resp.arg_slice(sl, try list_get(read args, 0) else DrainError.Oom)
+                                        let authed = bytes_len(read requirepass) == 0 or auth_ok
+                                        if authed and Str.eq_ci(cmd, str_slice("WATCH")) {
+                                            if in_multi {
+                                                try Resp.write_err(inout tx, str_slice("ERR WATCH inside MULTI is not allowed"))
+                                            } else if pr.argc < 2 {
+                                                try Resp.write_err(inout tx, str_slice("ERR wrong number of arguments for 'watch' command"))
+                                            } else {
+                                                if watch_count == 0 {
+                                                    watch_epoch = Db.watch_epoch(read db)
+                                                    watch_dirty = false
+                                                } else if watch_epoch != Db.watch_epoch(read db) {
+                                                    watch_dirty = true
+                                                }
+                                                var wi = 1
+                                                while wi < pr.argc {
+                                                    let wksl = try Resp.arg_slice(sl, try list_get(read args, wi) else DrainError.Oom)
+                                                    if not (try watch_buf_has(read watch_q, wksl)) {
+                                                        _ = try Db.key_type_live(inout db, wksl, now_ms)
+                                                        let wkb = try bytes_from_slice(wksl) else DrainError.Oom
+                                                        let ver = try Db.watch_key(inout db, read wkb)
+                                                        try Resp.encode_pair_int(inout watch_q, read wkb, ver)
+                                                        watch_count = watch_count +% 1
+                                                    }
+                                                    wi = wi +% 1
+                                                }
+                                                try Resp.write_ok(inout tx)
+                                            }
+                                        } else if authed and not in_multi and Str.eq_ci(cmd, str_slice("UNWATCH")) {
+                                            clear_watch_buf(inout db, inout watch_q, inout watch_count, inout watch_dirty)
                                             try Resp.write_ok(inout tx)
-                                        }
-                                    } else if authed and Str.eq_ci(cmd, str_slice("DISCARD")) {
-                                        if not in_multi {
-                                            try Resp.write_err(inout tx, str_slice("ERR DISCARD without MULTI"))
+                                        } else if authed and Str.eq_ci(cmd, str_slice("MULTI")) {
+                                            if in_multi {
+                                                try Resp.write_err(inout tx, str_slice("ERR MULTI calls can not be nested"))
+                                            } else {
+                                                in_multi = true
+                                                multi_count = 0
+                                                buf_clear(inout multi_q)
+                                                try Resp.write_ok(inout tx)
+                                            }
+                                        } else if authed and Str.eq_ci(cmd, str_slice("DISCARD")) {
+                                            if not in_multi {
+                                                try Resp.write_err(inout tx, str_slice("ERR DISCARD without MULTI"))
+                                            } else {
+                                                in_multi = false
+                                                multi_count = 0
+                                                buf_clear(inout multi_q)
+                                                clear_watch_buf(inout db, inout watch_q, inout watch_count, inout watch_dirty)
+                                                try Resp.write_ok(inout tx)
+                                            }
+                                        } else if authed and Str.eq_ci(cmd, str_slice("EXEC")) {
+                                            if not in_multi {
+                                                try Resp.write_err(inout tx, str_slice("ERR EXEC without MULTI"))
+                                            } else {
+                                                var aborted = false
+                                                if watch_count > 0 {
+                                                    if watch_dirty or watch_epoch != Db.watch_epoch(read db) {
+                                                        aborted = true
+                                                    } else if not (try check_watches_valid(inout db, read watch_q, now_ms)) {
+                                                        aborted = true
+                                                    }
+                                                    clear_watch_buf(inout db, inout watch_q, inout watch_count, inout watch_dirty)
+                                                }
+                                                if aborted {
+                                                    try Resp.write_null_array(inout tx)
+                                                } else {
+                                                    try exec_multi_queue(
+                                                        inout db,
+                                                        inout ps,
+                                                        inout stats,
+                                                        read multi_q,
+                                                        multi_count,
+                                                        now_ms,
+                                                        inout auth_ok,
+                                                        read requirepass,
+                                                        inout tx,
+                                                        inout laof,
+                                                        aof_enabled,
+                                                        inout want_rewrite,
+                                                        inout want_quit,
+                                                        inout cname
+                                                    )
+                                                }
+                                                in_multi = false
+                                                multi_count = 0
+                                                buf_clear(inout multi_q)
+                                            }
+                                        } else if authed and in_multi {
+                                            try Resp.encode_raw_cmd(inout multi_q, sl, read args)
+                                            multi_count = multi_count +% 1
+                                            try Resp.write_queued(inout tx)
+                                        } else if authed and (Str.eq_ci(cmd, str_slice("BLPOP")) or Str.eq_ci(cmd, str_slice("BRPOP"))) {
+                                            let is_left = Str.eq_ci(cmd, str_slice("BLPOP"))
+                                            if pr.argc < 3 {
+                                                try Resp.write_err(inout tx, str_slice("ERR wrong number of arguments for blocking pop command"))
+                                            } else {
+                                                let tsl = try Resp.arg_slice(sl, try list_get(read args, pr.argc -% 1) else DrainError.Oom)
+                                                match parse_block_timeout_ms(tsl) {
+                                                    ok(tms) => {
+                                                        with var kw = try buf_new(64) else DrainError.Oom {
+                                                            try Resp.encode_raw_cmd(inout kw, sl, read args)
+                                                            let kwsl = try buf_slice(read kw, 0, buf_len(read kw)) else DrainError.Oom
+                                                            let kwb = try bytes_from_slice(kwsl) else DrainError.Oom
+                                                            let pop = try try_pop_first_key(
+                                                                inout db,
+                                                                read kwb,
+                                                                is_left,
+                                                                now_ms,
+                                                                inout laof,
+                                                                inout aof_meta,
+                                                                aof_enabled
+                                                            )
+                                                            if pop.wrongtype {
+                                                                try Resp.write_wrongtype(inout tx)
+                                                            } else if pop.found {
+                                                                try Resp.write_array_header(inout tx, 2)
+                                                                try Resp.write_bulk_bytes(inout tx, read pop.key)
+                                                                try Resp.write_bulk_bytes(inout tx, read pop.val)
+                                                            } else {
+                                                                block_active = true
+                                                                block_left = is_left
+                                                                block_timeout_ms = tms
+                                                                block_keys_wire = kwb
+                                                            }
+                                                        } close buf_free(take kw)
+                                                    }
+                                                    err(_) => {
+                                                        try Resp.write_err(inout tx, str_slice("ERR timeout is not a float or out of range"))
+                                                    }
+                                                }
+                                            }
+                                        } else if authed and (try handle_pubsub_cmd(inout ps, cid, cmd, sl, read args, inout tx, inout sub_count)) {
+                                        } else if authed and sub_count > 0 and Str.eq_ci(cmd, str_slice("PING")) {
+                                            try Resp.write_array_header(inout tx, 2)
+                                            try Resp.write_bulk_slice(inout tx, str_slice("pong"))
+                                            if pr.argc >= 2 {
+                                                let msl = try Resp.arg_slice(sl, try list_get(read args, 1) else DrainError.Oom)
+                                                try Resp.write_bulk_slice(inout tx, msl)
+                                            } else {
+                                                try Resp.write_bulk_slice(inout tx, str_slice(""))
+                                            }
                                         } else {
-                                            in_multi = false
-                                            multi_count = 0
-                                            buf_clear(inout multi_q)
-                                            try Resp.write_ok(inout tx)
-                                        }
-                                    } else if authed and Str.eq_ci(cmd, str_slice("EXEC")) {
-                                        if not in_multi {
-                                            try Resp.write_err(inout tx, str_slice("ERR EXEC without MULTI"))
-                                        } else {
-                                            try exec_multi_queue(
+                                            try Store.exec_command(
                                                 inout db,
                                                 inout ps,
                                                 inout stats,
-                                                read multi_q,
-                                                multi_count,
+                                                sl,
+                                                read args,
                                                 now_ms,
                                                 inout auth_ok,
                                                 read requirepass,
@@ -389,114 +685,42 @@ fn exec_batch_in_when(
                                                 inout want_quit,
                                                 inout cname
                                             )
-                                            in_multi = false
-                                            multi_count = 0
-                                            buf_clear(inout multi_q)
                                         }
-                                    } else if authed and in_multi {
-                                        try Resp.encode_raw_cmd(inout multi_q, sl, read args)
-                                        multi_count = multi_count +% 1
-                                        try Resp.write_queued(inout tx)
-                                    } else if authed and (Str.eq_ci(cmd, str_slice("BLPOP")) or Str.eq_ci(cmd, str_slice("BRPOP"))) {
-                                        let is_left = Str.eq_ci(cmd, str_slice("BLPOP"))
-                                        if pr.argc < 3 {
-                                            try Resp.write_err(inout tx, str_slice("ERR wrong number of arguments for blocking pop command"))
-                                        } else {
-                                            let tsl = try Resp.arg_slice(sl, try list_get(read args, pr.argc -% 1) else DrainError.Oom)
-                                            match parse_block_timeout_ms(tsl) {
-                                                ok(tms) => {
-                                                    with var kw = try buf_new(64) else DrainError.Oom {
-                                                        try Resp.encode_raw_cmd(inout kw, sl, read args)
-                                                        let kwsl = try buf_slice(read kw, 0, buf_len(read kw)) else DrainError.Oom
-                                                        let kwb = try bytes_from_slice(kwsl) else DrainError.Oom
-                                                        let pop = try try_pop_first_key(
-                                                            inout db,
-                                                            read kwb,
-                                                            is_left,
-                                                            now_ms,
-                                                            inout laof,
-                                                            inout aof_meta,
-                                                            aof_enabled
-                                                        )
-                                                        if pop.wrongtype {
-                                                            try Resp.write_wrongtype(inout tx)
-                                                        } else if pop.found {
-                                                            try Resp.write_array_header(inout tx, 2)
-                                                            try Resp.write_bulk_bytes(inout tx, read pop.key)
-                                                            try Resp.write_bulk_bytes(inout tx, read pop.val)
-                                                        } else {
-                                                            block_active = true
-                                                            block_left = is_left
-                                                            block_timeout_ms = tms
-                                                            block_keys_wire = kwb
-                                                        }
-                                                    } close buf_free(take kw)
-                                                }
-                                                err(_) => {
-                                                    try Resp.write_err(inout tx, str_slice("ERR timeout is not a float or out of range"))
-                                                }
-                                            }
-                                        }
-                                    } else if authed and (try handle_pubsub_cmd(inout ps, cid, cmd, sl, read args, inout tx, inout sub_count)) {
-                                    } else if authed and sub_count > 0 and Str.eq_ci(cmd, str_slice("PING")) {
-                                        try Resp.write_array_header(inout tx, 2)
-                                        try Resp.write_bulk_slice(inout tx, str_slice("pong"))
-                                        if pr.argc >= 2 {
-                                            let msl = try Resp.arg_slice(sl, try list_get(read args, 1) else DrainError.Oom)
-                                            try Resp.write_bulk_slice(inout tx, msl)
-                                        } else {
-                                            try Resp.write_bulk_slice(inout tx, str_slice(""))
-                                        }
-                                    } else {
-                                        try Store.exec_command(
-                                            inout db,
-                                            inout ps,
-                                            inout stats,
-                                            sl,
-                                            read args,
-                                            now_ms,
-                                            inout auth_ok,
-                                            read requirepass,
-                                            inout tx,
-                                            inout laof,
-                                            aof_enabled,
-                                            inout want_rewrite,
-                                            inout want_quit,
-                                            inout cname
-                                        )
                                     }
+                                    pos = pos +% pr.consumed
                                 }
-                                pos = pos +% pr.consumed
-                            }
-                            err(e) => {
-                                if Eq.eq(read e, read DrainError.Incomplete) {
+                                err(e) => {
+                                    if Eq.eq(read e, read DrainError.Incomplete) {
+                                        break
+                                    }
+                                    try Resp.write_err(inout tx, str_slice("ERR Protocol error"))
+                                    proto_err = true
+                                    pos = n
                                     break
                                 }
-                                try Resp.write_err(inout tx, str_slice("ERR Protocol error"))
-                                proto_err = true
-                                pos = n
-                                break
                             }
                         }
-                    }
-                    if aof_enabled and buf_len(read laof) > 0 {
-                        let asl = try buf_slice(read laof, 0, buf_len(read laof)) else DrainError.Oom
-                        try buf_append_slice(inout aof_buf, asl) else DrainError.Oom
-                        aof_meta.enqueued_seq = aof_meta.enqueued_seq +% 1
-                        wait_seq = aof_meta.enqueued_seq
-                    }
-                    if aof_enabled and want_rewrite {
-                        aof_meta.rewrite_req = true
-                    }
-                    let tsl = try buf_slice(read tx, 0, buf_len(read tx)) else DrainError.Oom
-                    let reply = try bytes_from_slice(tsl) else DrainError.Oom
-                    let msl = try buf_slice(read multi_q, 0, buf_len(read multi_q)) else DrainError.Oom
-                    let multi_wire = try bytes_from_slice(msl) else DrainError.Oom
-                    return ok(BatchOut { reply: reply, consumed: pos, wait_seq: wait_seq, auth_ok: auth_ok, client_name: cname, want_quit: want_quit, proto_err: proto_err, oom: false, in_multi: in_multi, multi_count: multi_count, multi_wire: multi_wire, sub_count: sub_count, block_active: block_active, block_left: block_left, block_timeout_ms: block_timeout_ms, block_keys_wire: block_keys_wire })
-                } close buf_free(take laof)
-            } close buf_free(take tx)
-        } close list_free(take args)
-    } close buf_free(take multi_q)
+                        if aof_enabled and buf_len(read laof) > 0 {
+                            let asl = try buf_slice(read laof, 0, buf_len(read laof)) else DrainError.Oom
+                            try buf_append_slice(inout aof_buf, asl) else DrainError.Oom
+                            aof_meta.enqueued_seq = aof_meta.enqueued_seq +% 1
+                            wait_seq = aof_meta.enqueued_seq
+                        }
+                        if aof_enabled and want_rewrite {
+                            aof_meta.rewrite_req = true
+                        }
+                        let tsl = try buf_slice(read tx, 0, buf_len(read tx)) else DrainError.Oom
+                        let reply = try bytes_from_slice(tsl) else DrainError.Oom
+                        let msl = try buf_slice(read multi_q, 0, buf_len(read multi_q)) else DrainError.Oom
+                        let multi_wire = try bytes_from_slice(msl) else DrainError.Oom
+                        let wsl = try buf_slice(read watch_q, 0, buf_len(read watch_q)) else DrainError.Oom
+                        let watch_wire = try bytes_from_slice(wsl) else DrainError.Oom
+                        return ok(BatchOut { reply: reply, consumed: pos, wait_seq: wait_seq, auth_ok: auth_ok, client_name: cname, want_quit: want_quit, proto_err: proto_err, oom: false, in_multi: in_multi, multi_count: multi_count, multi_wire: multi_wire, watch_count: watch_count, watch_epoch: watch_epoch, watch_dirty: watch_dirty, watch_wire: watch_wire, sub_count: sub_count, block_active: block_active, block_left: block_left, block_timeout_ms: block_timeout_ms, block_keys_wire: block_keys_wire })
+                    } close buf_free(take laof)
+                } close buf_free(take tx)
+            } close list_free(take args)
+        } close buf_free(take multi_q)
+    } close buf_free(take watch_q)
 }
 
 fn send_all_bytes(stream: read TcpStream, data: read Bytes) -> Result(Unit, DrainError) with Net {
@@ -639,6 +863,10 @@ fn handle_client(
         var in_multi = false
         var multi_count = 0
         var multi_wire = ""
+        var watch_count = 0
+        var watch_epoch = 0
+        var watch_dirty = false
+        var watch_wire = ""
         var sub_count = 0
         var cur_timeout = 1000
         var done = false
@@ -692,6 +920,10 @@ fn handle_client(
                                         read multi_wire,
                                         in_multi,
                                         multi_count,
+                                        read watch_wire,
+                                        watch_count,
+                                        watch_epoch,
+                                        watch_dirty,
                                         sub_count,
                                         now_ms,
                                         auth_ok,
@@ -703,7 +935,7 @@ fn handle_client(
                                             yield bo
                                         }
                                         err(_) => {
-                                            yield empty_batch(auth_ok, read cname, true, in_multi, multi_count, read multi_wire, sub_count)
+                                            yield empty_batch(auth_ok, read cname, true, in_multi, multi_count, read multi_wire, watch_count, watch_epoch, watch_dirty, read watch_wire, sub_count)
                                         }
                                     }
                                 }
@@ -717,6 +949,10 @@ fn handle_client(
                                     in_multi = batch.in_multi
                                     multi_count = batch.multi_count
                                     multi_wire = batch.multi_wire
+                                    watch_count = batch.watch_count
+                                    watch_epoch = batch.watch_epoch
+                                    watch_dirty = batch.watch_dirty
+                                    watch_wire = batch.watch_wire
                                     sub_count = batch.sub_count
                                     if batch.consumed > 0 {
                                         match buf_consume_front(inout rx, batch.consumed) {
@@ -780,6 +1016,11 @@ fn handle_client(
                 }
             }
             err(_) => {
+            }
+        }
+        if watch_count > 0 {
+            when (inout db_c) {
+                clear_watch_bytes(inout db_c, read watch_wire)
             }
         }
         when (inout ps_c) {
